@@ -1,0 +1,19 @@
+//! Linux tunnel server: authenticates devices, connects to targets and keeps idle connections
+//! alive.
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("the server supports Linux only");
+
+pub mod access;
+pub mod auth;
+pub mod config;
+pub mod db;
+pub mod device;
+pub mod keepalive;
+pub mod publish;
+pub mod registry;
+pub mod server;
+mod sessions;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T, E = Error> = std::result::Result<T, E>;

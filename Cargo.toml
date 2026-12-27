@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "vendor/ipstack"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+tunnel-proto = { path = "crates/proto" }
+tunnel-core = { path = "crates/core" }
+ipstack = { path = "vendor/ipstack" }
+argon2 = "0.6"
+atomic-waker = "1.1"
+base64 = "0.22"
+etherparse = { version = "0.21", default-features = false, features = ["std"] }
+getrandom = "0.3"
+httpdate = "1"
+libc = "0.2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.10"
+socket2 = { version = "0.6", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1.54", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+zeroize = { version = "1", features = ["derive", "serde"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

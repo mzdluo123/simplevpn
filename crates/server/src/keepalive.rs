@@ -1,0 +1,221 @@
+//! Keeps the idle connections of one device alive at common moments, so that the phone's radio
+//! wakes once for all of them.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use atomic_waker::AtomicWaker;
+use tokio::time::{Instant, sleep_until};
+use tunnel_proto::relay::Command;
+
+/// Traffic within this time before a tick makes a ping pointless.
+const JUST_ACTIVE_MS: u64 = 1000;
+
+pub struct Slot {
+    keep: bool,
+    last_activity: AtomicU64,
+    ping: AtomicBool,
+    abort: AtomicBool,
+    waker: AtomicWaker,
+}
+
+impl Slot {
+    pub fn poll_command(&self, cx: &mut Context<'_>) -> Poll<Command> {
+        self.waker.register(cx.waker());
+        if self.abort.load(Ordering::Acquire) {
+            return Poll::Ready(Command::Abort);
+        }
+        if self.ping.swap(false, Ordering::AcqRel) {
+            return Poll::Ready(Command::Ping);
+        }
+        Poll::Pending
+    }
+}
+
+#[derive(Default)]
+struct Group {
+    slots: HashMap<u64, Arc<Slot>>,
+    next_id: u64,
+    running: bool,
+}
+
+pub struct Keepalive {
+    base: Instant,
+    interval_ms: AtomicU64,
+    last_tick: AtomicU64,
+    group: Mutex<Group>,
+}
+
+/// Membership of one connection.
+pub struct Member {
+    keepalive: Arc<Keepalive>,
+    id: u64,
+    pub slot: Arc<Slot>,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.keepalive.group.lock().unwrap().slots.remove(&self.id);
+    }
+}
+
+impl Member {
+    /// Records traffic in either direction.
+    pub fn touch(&self) {
+        self.slot.last_activity.store(self.keepalive.now(), Ordering::Relaxed);
+    }
+
+    /// Data from the device means its radio is awake. If at least half the interval has passed,
+    /// pinging now replaces a wake-up later.
+    pub fn on_device_data(&self) {
+        let keepalive = &self.keepalive;
+        let last = keepalive.last_tick.load(Ordering::Relaxed);
+        if keepalive.now().saturating_sub(last) * 2 >= keepalive.interval_ms.load(Ordering::Relaxed) {
+            keepalive.tick(&keepalive.group.lock().unwrap());
+        }
+    }
+}
+
+impl Keepalive {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            interval_ms: AtomicU64::new(0),
+            last_tick: AtomicU64::new(0),
+            group: Mutex::default(),
+        })
+    }
+
+    fn now(&self) -> u64 {
+        self.base.elapsed().as_millis() as u64
+    }
+
+    /// Adds a connection. `interval` applies to the whole device from now on.
+    pub fn join(self: &Arc<Self>, keep: bool, interval: Duration) -> Member {
+        self.interval_ms.store(interval.as_millis() as u64, Ordering::Relaxed);
+        let slot = Arc::new(Slot {
+            keep,
+            last_activity: AtomicU64::new(self.now()),
+            ping: AtomicBool::new(false),
+            abort: AtomicBool::new(false),
+            waker: AtomicWaker::new(),
+        });
+        let mut group = self.group.lock().unwrap();
+        let id = group.next_id;
+        group.next_id += 1;
+        group.slots.insert(id, slot.clone());
+        if !group.running {
+            group.running = true;
+            self.last_tick.store(self.now(), Ordering::Relaxed);
+            tokio::spawn(self.clone().run());
+        }
+        Member { keepalive: self.clone(), id, slot }
+    }
+
+    async fn run(self: Arc<Self>) {
+        loop {
+            let due = self.last_tick.load(Ordering::Relaxed) + self.interval_ms.load(Ordering::Relaxed);
+            sleep_until(self.base + Duration::from_millis(due)).await;
+            let mut group = self.group.lock().unwrap();
+            if group.slots.is_empty() {
+                group.running = false;
+                return;
+            }
+            // Traffic may have moved the tick while we slept.
+            let due = self.last_tick.load(Ordering::Relaxed) + self.interval_ms.load(Ordering::Relaxed);
+            if self.now() >= due {
+                self.tick(&group);
+            }
+        }
+    }
+
+    /// Pings kept connections and closes the others that were idle for a full interval.
+    fn tick(&self, group: &Group) {
+        let now = self.now();
+        let interval = self.interval_ms.load(Ordering::Relaxed);
+        self.last_tick.store(now, Ordering::Relaxed);
+        for slot in group.slots.values() {
+            let idle = now.saturating_sub(slot.last_activity.load(Ordering::Relaxed));
+            let command = match slot.keep {
+                true if idle >= JUST_ACTIVE_MS => &slot.ping,
+                false if idle >= interval => &slot.abort,
+                _ => continue,
+            };
+            command.store(true, Ordering::Release);
+            slot.waker.wake();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+
+    use super::*;
+
+    const INTERVAL: Duration = Duration::from_secs(40);
+
+    async fn next(member: &Member) -> Command {
+        poll_fn(|cx| member.slot.poll_command(cx)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_kept_connections_are_pinged_at_the_same_moment() {
+        let keepalive = Keepalive::new();
+        let a = keepalive.join(true, INTERVAL);
+        tokio::time::sleep(Duration::from_secs(13)).await;
+        let b = keepalive.join(true, INTERVAL);
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert!(matches!(tokio::join!(next(&a), next(&b)), (Command::Ping, Command::Ping)));
+        }
+        let elapsed = start.elapsed().as_secs();
+        assert!((107..=108).contains(&elapsed), "{elapsed}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unmarked_connections_are_closed_once_idle_for_an_interval() {
+        let keepalive = Keepalive::new();
+        let kept = keepalive.join(true, INTERVAL);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let idle = keepalive.join(false, INTERVAL);
+        let start = Instant::now();
+        assert!(matches!(next(&idle).await, Command::Abort));
+        assert_eq!(start.elapsed().as_secs(), 79);
+        assert!(matches!(next(&kept).await, Command::Ping));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_traffic_pulls_the_ping_forward() {
+        let keepalive = Keepalive::new();
+        let push = keepalive.join(true, INTERVAL);
+        let web = keepalive.join(false, INTERVAL);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        web.on_device_data();
+        assert!(tokio::time::timeout(Duration::ZERO, next(&push)).await.is_err(), "too early");
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        web.on_device_data();
+        assert!(matches!(tokio::time::timeout(Duration::ZERO, next(&push)).await, Ok(Command::Ping)));
+        // The regular ping moves by a full interval.
+        let start = Instant::now();
+        assert!(matches!(next(&push).await, Command::Ping));
+        assert_eq!(start.elapsed(), INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_timer_runs_without_connections() {
+        let keepalive = Keepalive::new();
+        drop(keepalive.join(true, INTERVAL));
+        tokio::time::sleep(INTERVAL * 2).await;
+        assert!(!keepalive.group.lock().unwrap().running);
+        let again = keepalive.join(true, INTERVAL);
+        assert!(matches!(next(&again).await, Command::Ping));
+    }
+}

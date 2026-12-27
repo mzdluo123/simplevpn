@@ -1,0 +1,219 @@
+# SimpleVPN
+
+一套省电优先的隧道 VPN：Android、iOS、macOS、Windows 客户端，加一个 Linux 服务器。界面用 Flutter，核心和服务器用 Rust。
+
+它为这样的网络设计：只放行 TCP，中间盒要求 HTTP Upgrade。设备的全部流量都进隧道，用户只需要用户名和密码。
+
+> [!WARNING]
+> 分帧和认证代码没有经过安全审计。Windows、iOS 和 macOS 的系统层还没有在真实设备上跑过，见[当前状态](#当前状态)。
+
+## 特点
+
+- **省电**：TCP 在设备本地终结，内层 ACK 和 keepalive 不占用射频。没有数据时核心不轮询；保活由服务器统一发起，多条连接只唤醒一次。
+- **加密**：`Noise_IK_25519_AESGCM_SHA256`，由 [snow](https://github.com/mcginty/snow) 实现。每条连接重新握手。
+- **低延迟**：目标地址和首批数据随 Upgrade 请求发出，TCP 建立后一个往返就能收到首字节。
+- **真实 DNS**：不用 Fake-IP，所有查询共用一条连接。
+- **设备密钥**：私钥在设备上生成，从不上传；密码只在登录时使用一次，不保存。
+- **集中配置**：入口、Host 和各项参数由服务器下发。客户端先验证新配置，不能用就保留上一份。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    App[应用] -->|IP 包| Tun[虚拟网卡]
+    Tun --> Core[Rust 核心]
+    Core -->|HTTP Upgrade 后为密文| Box[中间盒]
+    Box --> Server[Linux 服务器]
+    Server --> Target[目标网站]
+    Server --> DNS[本机 Unbound]
+```
+
+| 流量 | 处理方式 |
+| --- | --- |
+| TCP | 在本地完成握手，每条连接对应一条外层连接 |
+| UDP | 每个本地端口对应一条外层连接，服务器使用固定的出口端口，支持打洞 |
+| DNS | 发往 `198.18.0.2` 的查询共用一条外层连接，由服务器解析 |
+| QUIC（UDP 443） | 默认拒绝，浏览器会退回 TCP |
+
+## 当前状态
+
+| 部分 | 已验证 | 未验证 |
+| --- | --- | --- |
+| 核心、服务器 | 单元测试和端到端测试；在 Debian 12 容器中安装和运行 | 真实的中间盒和运营商网络 |
+| Android | 模拟器：登录、上网、换网、关闭界面后继续运行、吊销、退出登录 | 真机耗电、Doze 下的推送、“屏蔽未使用 VPN 的连接” |
+| Windows | 编译、单元测试、界面与服务的通信、安装脚本编译 | Wintun、路由、WFP 规则、睡眠唤醒、实际安装 |
+| iOS、macOS | Swift 语法、用 API 替身做的类型检查、Xcode 工程结构 | Xcode 编译、签名、在设备上运行 |
+
+## 部署服务器
+
+需要一台 Debian 或 Ubuntu 服务器。在开发机上构建静态程序（没有 `musl-gcc` 时使用 Docker）：
+
+```bash
+scripts/build-server.sh        # 生成 dist/tunnel-server
+```
+
+把仓库和 `dist/tunnel-server` 放到服务器上，然后：
+
+```bash
+sudo deploy/install.sh dist/tunnel-server   # 安装程序、Unbound、systemd 服务和系统参数
+sudo vi /etc/tunnel/client.json             # 填入口的 IP、端口、Host，以及上一步输出的公钥
+sudo tunnel-server config publish           # 检查配置并发布
+sudo tunnel-server user add alice           # 创建账号
+sudo tunnel-server bootstrap                # 输出引导链接和二维码，交给用户
+```
+
+再次运行 `install.sh` 即可升级，已有的配置和密钥会保留。
+
+服务器默认监听 `9443` 端口，由中间盒把入口流量转发过来。客户端配置里的入口地址必须是 IP。如果服务器无法经公网地址访问自己，用
+`config publish --force` 跳过连通性检查。
+
+### 管理命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `user add`、`passwd`、`limit`、`remove`、`list` | 管理账号；`passwd --revoke-devices` 同时吊销全部设备 |
+| `device list <用户>`、`device revoke <设备 ID>` | 查看和吊销设备，吊销后立即断开 |
+| `config publish`、`config show` | 发布和查看下发给客户端的配置 |
+| `bootstrap` | 输出引导链接和二维码 |
+| `keygen` | 生成服务器私钥，不会覆盖已有文件 |
+| `backup` | 把数据库的一致副本写到标准输出 |
+
+### 配置文件
+
+| 文件 | 内容 |
+| --- | --- |
+| [`/etc/tunnel/server.toml`](deploy/server.toml) | 监听地址、密钥、解析器、默认保活间隔、允许访问的内网网段 |
+| [`/etc/tunnel/client.json`](deploy/client.json) | 下发给客户端的配置，修改后要运行 `config publish` |
+
+`client.json` 的字段：
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `endpoints` | 必填 | 入口列表，按顺序尝试；`host` 只是 HTTP 头，可以与地址不同 |
+| `ipv6` | `false` | 服务器有 IPv6 时才开启，要与 `server.toml` 一致 |
+| `block_quic` | `true` | 是否拒绝 QUIC |
+| `keep_ports` | 5223、5228–5230 | 始终保活的目标端口，用于推送 |
+| `window_kb` | 256 / 1024 | 接收窗口的初始值和上限；高延迟网络可以提高上限 |
+| `min_app_version` | `1.0.0` | 低于此版本时提示更新 |
+| `preconnect` | `0` | 亮屏时预建的 TCP 连接数，最多 2；会增加耗电 |
+
+### 更换服务器密钥
+
+1. 把旧密钥改名，并写入 `server.toml` 的 `old_private_key_files`。
+2. 运行 `tunnel-server keygen`，然后重启服务。
+3. 发布同时包含新旧公钥的两个入口。
+4. 等设备都更新后，删除旧入口和旧密钥。
+
+### 备份
+
+私钥丢失后，所有设备都要重新导入引导配置，所以要定期备份。先安装 `age` 并创建目录
+`/var/backups/tunnel`，再把接收者写入 `/etc/tunnel/backup.env`：
+
+```bash
+TUNNEL_BACKUP_RECIPIENT=age1…
+```
+
+然后运行 `sudo systemctl enable --now tunnel-backup.timer`，每天会生成一份加密备份，保留 30 天。
+
+## 构建客户端
+
+想让用户免去扫码，就在构建前把 `bootstrap` 输出的链接写入 `app/assets/bootstrap.txt`。文件为空时，用户在登录页的“高级”里扫码或粘贴链接。
+
+### Android
+
+需要 Flutter 3.32、JDK 17–23、Android SDK 36、NDK 29.0.14206865 和 Rust：
+
+```bash
+rustup target add aarch64-linux-android x86_64-linux-android
+cd app
+flutter build apk --release --target-platform android-arm64,android-x64
+```
+
+Gradle 会自动编译 Rust 核心。正式发布前创建 `app/android/key.properties`，否则使用调试密钥签名：
+
+```properties
+storeFile=release.jks
+storePassword=…
+keyAlias=…
+keyPassword=…
+```
+
+`storeFile` 相对于 `app/android`。签名密钥一定要备份，丢失后无法覆盖升级。
+
+### Windows
+
+需要 Rust（MSVC）、Flutter 和 Visual Studio 的 C++ 工具。安装了 Inno Setup 时会同时生成安装程序：
+
+```powershell
+scripts\build-windows.ps1 [-CertificateThumbprint <指纹>]
+```
+
+结果在 `dist\windows`。仓库要放在本地磁盘上，不能是 `\\wsl$` 之类的网络路径。
+
+### iOS 和 macOS
+
+需要 Mac 和付费的 Apple 开发者账号。签名、分发和首次编译要检查的事项见 [app/apple/README.md](app/apple/README.md)。
+
+## 开发
+
+| 目录 | 内容 |
+| --- | --- |
+| `crates/proto` | 握手、分帧、流控、转发，客户端和服务器共用 |
+| `crates/core` | 协议栈接口、DNS、连接管理、省电策略 |
+| `crates/ffi` | [C 接口](crates/ffi/include/tunnel.h)和 Android JNI |
+| `crates/winsvc` | Windows 系统服务 |
+| `crates/server` | Linux 服务器和管理命令 |
+| `crates/cli` | Linux 命令行客户端，用来测试核心 |
+| `vendor/ipstack` | 带 RST 补丁的 ipstack，改动见 [PATCH.md](vendor/ipstack/PATCH.md) |
+| `app` | Flutter 界面和各平台的系统层 |
+| `deploy`、`installer`、`scripts` | 部署文件、Windows 安装程序、构建脚本 |
+
+运行测试：
+
+```bash
+cargo test --workspace
+cargo build --release -p tunnel-server -p tunnel-cli
+tests/e2e/run.py               # 约 3 分钟，不需要 root；加名称只运行部分测试
+(cd app && flutter test)
+```
+
+端到端测试在独立的网络命名空间里运行真实的客户端和服务器，中间是一个只放行 Upgrade 请求、会断开空闲连接的模拟中间盒。
+
+修改 `app/pigeons` 后要重新生成接口：
+
+```bash
+cd app
+dart run pigeon --input pigeons/tunnel.dart
+dart run pigeon --input pigeons/android.dart
+```
+
+### 协议要点
+
+- 消息 1 放在 `X-Tunnel` 头里，内容包括模式、网络类型、时间戳、目标地址和最多 2048 字节首批数据。
+- 服务器拒绝时间相差超过 10 分钟的请求和重复的请求。客户端时钟不准时，按 404 响应的 `Date` 校正后重试。
+- 所有拒绝都回答同样的 404，不透露原因。连续 3 次 404 后，客户端提示重新登录。
+- 每帧是 2 字节长度加一条 Noise 消息，类型有 DATA、PING、PONG 和 FIN。没收到 FIN 就断开时，应用会收到 RST。
+- 两个方向的初始额度都是 64 KiB，接收方归还额度时可以多给，因此窗口大小不需要协商。
+
+### 真机验收清单
+
+- [ ] 在诊断页分别测出 Wi-Fi 和蜂窝的空闲超时
+- [ ] 与不开 VPN 对比耗电：熄屏待机 8 小时、挂着聊天软件 8 小时、看视频 1 小时、断网 1 小时
+- [ ] 语音通话；连续运行 24 小时
+- [ ] Android：Doze 下推送能否到达；开启“始终开启的 VPN”和“屏蔽未使用 VPN 的连接”
+- [ ] iOS：200 条连接并下载大文件时内存不超过 40 MiB；推送是否延迟
+- [ ] macOS：系统扩展的安装、升级和卸载；合盖唤醒
+- [ ] Windows：多网卡下的 DNS 泄漏；服务崩溃后路由能否清理；睡眠唤醒
+
+## 已知限制
+
+- 服务器私钥泄露后，过去录下的目标地址和首批数据可以被解开；之后的数据不受影响。
+- 切换网络会断开所有连接，由应用自己重连。
+- UDP 走在 TCP 上，丢包时语音和游戏会卡顿。
+- 连接期间，发往局域网设备的流量也进隧道，因此无法访问它们。
+
+## 第三方组件
+
+- [ipstack](https://github.com/narrowlink/ipstack)（Apache-2.0）的修改版在 `vendor/ipstack`。
+- [nlohmann/json](https://github.com/nlohmann/json)（MIT）在 `app/windows/runner/third_party`。
+- [Wintun](https://www.wintun.net/) 的官方签名版本由 Windows 构建脚本下载，不在仓库中。

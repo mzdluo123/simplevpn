@@ -1,0 +1,195 @@
+#include "tunnel_host.h"
+
+#include <utility>
+
+#include "utils.h"
+
+using flutter::EncodableList;
+using flutter::EncodableValue;
+using nlohmann::json;
+using simplevpn::ErrorOr;
+using simplevpn::FlutterError;
+using simplevpn::ProbeResult;
+using simplevpn::TunnelSettings;
+using simplevpn::TunnelState;
+using simplevpn::TunnelStatus;
+
+namespace {
+
+TunnelState ParseState(const std::string& name) {
+  if (name == "signedOut") return TunnelState::kSignedOut;
+  if (name == "disconnected") return TunnelState::kDisconnected;
+  if (name == "connecting") return TunnelState::kConnecting;
+  if (name == "connected") return TunnelState::kConnected;
+  if (name == "waitingNetwork") return TunnelState::kWaitingNetwork;
+  return TunnelState::kFailed;
+}
+
+TunnelStatus ParseStatus(const json& status) {
+  TunnelStatus parsed(ParseState(status.value("state", "")),
+                      status.value("connectedAtMs", int64_t{0}),
+                      status.value("rxBytes", int64_t{0}),
+                      status.value("txBytes", int64_t{0}));
+  if (const auto code = status.find("errorCode");
+      code != status.end() && code->is_string()) {
+    parsed.set_error_code(code->get<std::string>());
+  }
+  if (const auto username = status.find("username");
+      username != status.end() && username->is_string()) {
+    parsed.set_username(username->get<std::string>());
+  }
+  return parsed;
+}
+
+FlutterError ToError(const ServiceClient::Answer& answer) {
+  return FlutterError(answer.error_code, "",
+                      answer.error_details
+                          ? EncodableValue(*answer.error_details)
+                          : EncodableValue());
+}
+
+// For calls without a result.
+ServiceClient::AnswerHandler Finish(
+    std::function<void(std::optional<FlutterError>)> result) {
+  return [result = std::move(result)](const ServiceClient::Answer& answer) {
+    if (answer.error_code.empty()) {
+      result(std::nullopt);
+    } else {
+      result(ToError(answer));
+    }
+  };
+}
+
+// For calls whose result |parse| turns into a T.
+template <typename T, typename Parse>
+ServiceClient::AnswerHandler Finish(std::function<void(ErrorOr<T>)> result,
+                                    Parse parse) {
+  return [result = std::move(result),
+          parse](const ServiceClient::Answer& answer) {
+    if (answer.error_code.empty()) {
+      result(ErrorOr<T>(parse(answer.result)));
+    } else {
+      result(ErrorOr<T>(ToError(answer)));
+    }
+  };
+}
+
+}  // namespace
+
+ServiceTunnelHost::ServiceTunnelHost(flutter::BinaryMessenger* messenger,
+                                     HWND window, UINT message)
+    : messenger_(messenger),
+      events_(messenger),
+      client_(
+          [window, message] { ::PostMessageW(window, message, 0, 0); },
+          [this](const json& status) {
+            events_.OnStatus(
+                ParseStatus(status), [] {}, [](const FlutterError&) {});
+          }) {
+  simplevpn::TunnelHost::SetUp(messenger_, this);
+}
+
+ServiceTunnelHost::~ServiceTunnelHost() {
+  simplevpn::TunnelHost::SetUp(messenger_, nullptr);
+}
+
+void ServiceTunnelHost::Login(
+    const std::string& username, const std::string& password,
+    const std::string& device_name, const std::string* replace_device,
+    std::function<void(std::optional<FlutterError> reply)> result) {
+  json params = {{"username", username},
+                 {"password", password},
+                 {"deviceName", device_name},
+                 {"replaceDevice", nullptr}};
+  if (replace_device) {
+    params["replaceDevice"] = *replace_device;
+  }
+  client_.Call("login", std::move(params), Finish(std::move(result)));
+}
+
+void ServiceTunnelHost::Logout(
+    std::function<void(std::optional<FlutterError> reply)> result) {
+  client_.Call("logout", nullptr, Finish(std::move(result)));
+}
+
+void ServiceTunnelHost::Start(
+    std::function<void(std::optional<FlutterError> reply)> result) {
+  client_.Call("start", nullptr, Finish(std::move(result)));
+}
+
+void ServiceTunnelHost::Stop(
+    std::function<void(std::optional<FlutterError> reply)> result) {
+  client_.Call("stop", nullptr, Finish(std::move(result)));
+}
+
+void ServiceTunnelHost::Status(
+    std::function<void(ErrorOr<TunnelStatus> reply)> result) {
+  client_.Call("status", nullptr, Finish(std::move(result), ParseStatus));
+}
+
+void ServiceTunnelHost::HasBootstrap(
+    std::function<void(ErrorOr<bool> reply)> result) {
+  client_.Call("hasBootstrap", nullptr,
+               Finish(std::move(result), [](const json& answer) {
+                 return answer.get<bool>();
+               }));
+}
+
+void ServiceTunnelHost::ImportBootstrap(
+    const std::string& uri,
+    std::function<void(std::optional<FlutterError> reply)> result) {
+  client_.Call("importBootstrap", {{"uri", uri}}, Finish(std::move(result)));
+}
+
+void ServiceTunnelHost::RunProbe(
+    int64_t max_seconds,
+    std::function<void(ErrorOr<EncodableList> reply)> result) {
+  client_.Call(
+      "runProbe", {{"maxSeconds", max_seconds}},
+      Finish(std::move(result), [](const json& answer) {
+        EncodableList results;
+        for (const json& probe : answer) {
+          results.push_back(flutter::CustomEncodableValue(
+              ProbeResult(probe.value("idleSeconds", int64_t{0}),
+                          probe.value("alive", false))));
+        }
+        return results;
+      }));
+}
+
+void ServiceTunnelHost::ExportLogs(
+    std::function<void(ErrorOr<std::string> reply)> result) {
+  client_.Call("exportLogs", nullptr,
+               Finish(std::move(result), [](const json& answer) {
+                 return answer.get<std::string>();
+               }));
+}
+
+void ServiceTunnelHost::Settings(
+    std::function<void(ErrorOr<TunnelSettings> reply)> result) {
+  client_.Call("settings", nullptr,
+               Finish(std::move(result), [](const json& answer) {
+                 return TunnelSettings(answer.value("startOnBoot", false),
+                                       answer.value("powerSaving", true));
+               }));
+}
+
+void ServiceTunnelHost::UpdateSettings(
+    const TunnelSettings& settings,
+    std::function<void(std::optional<FlutterError> reply)> result) {
+  client_.Call("updateSettings",
+               {{"startOnBoot", settings.start_on_boot()},
+                {"powerSaving", settings.power_saving()}},
+               Finish(std::move(result)));
+}
+
+void ServiceTunnelHost::DeviceName(
+    std::function<void(ErrorOr<std::string> reply)> result) {
+  wchar_t name[256];
+  DWORD size = ARRAYSIZE(name);
+  if (::GetComputerNameExW(ComputerNameDnsHostname, name, &size)) {
+    result(Utf8FromUtf16(name));
+  } else {
+    result(FlutterError("internal"));
+  }
+}

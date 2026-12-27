@@ -1,0 +1,13 @@
+# /etc/tunnel/server.toml
+listen = "0.0.0.0:9443"
+path = "/tunnel"
+private_key_file = "/etc/tunnel/server.key"
+# Keys that stay valid while devices move to a new one:
+# old_private_key_files = ["/etc/tunnel/server.old.key"]
+database = "/var/lib/tunnel/tunnel.db"      # accounts and devices, SQLite
+client_config = "/etc/tunnel/client.json"   # sent to clients by `config publish`
+ping_seconds = { wifi = 40, cellular = 40 } # until a device reported a measurement
+resolver = "127.0.0.1:53"
+ipv6 = false                                # false: AAAA queries are answered "no record"
+# Internal ranges clients may reach; everything not public is denied by default.
+# allow_networks = ["10.1.0.0/16"]

@@ -1,0 +1,12 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  exclude:
+    - lib/src/tunnel_api.g.dart
+
+formatter:
+  page_width: 120
+
+linter:
+  rules:
+    unawaited_futures: true

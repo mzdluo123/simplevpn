@@ -1,0 +1,26 @@
+[package]
+name = "ipstack"
+version = "1.1.1"
+edition = "2024"
+description = "Asynchronous lightweight userspace TCP/IP stack for TUN devices (vendored, see PATCH.md)"
+license = "Apache-2.0"
+repository = "https://github.com/narrowlink/ipstack"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ahash = { version = "0.8.16", default-features = false, features = ["std"] }
+atomic-waker = "1.1.2"
+bitflags = "2.13.2"
+etherparse = { version = "0.21.1", default-features = false, features = ["std"] }
+log = { version = "0.4.35", default-features = false }
+rand = { version = "0.10.4", default-features = false, features = ["thread_rng"] }
+thiserror = { version = "2.0.21", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = ["sync", "rt", "time", "io-util", "macros"] }
+
+[dev-dependencies]
+criterion = "0.8.2"
+rstest = { version = "0.29.1", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "test-util"] }

@@ -1,0 +1,282 @@
+//! Accepts connections, authenticates them and starts their session.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream},
+    sync::Semaphore,
+    time::timeout,
+};
+use tunnel_proto::{Conn, Mode, Welcome, WindowBudget, WindowConfig, handshake::ServerHandshake, http};
+
+use crate::{
+    Result,
+    access::AccessPolicy,
+    auth::Authenticator,
+    config::{KeyPair, ServerConfig},
+    device::Device,
+    registry::{Registry, ReplayGuard},
+    sessions,
+};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections of unknown clients that are signing in.
+const MAX_ENROLLING: usize = 64;
+const WINDOW: usize = 1 << 20;
+const TOTAL_WINDOWS: usize = 4 << 30;
+/// Gives up on devices that vanished while data was in flight.
+const UNACKED_TIMEOUT: Duration = Duration::from_secs(120);
+const REPORT_INTERVAL: Duration = Duration::from_secs(300);
+const RELOAD: &[u8] = b"reload\n";
+
+pub struct Server {
+    pub(crate) registry: Registry,
+    pub(crate) auth: Authenticator,
+    config: ServerConfig,
+    keys: Vec<KeyPair>,
+    access: AccessPolicy,
+    replays: ReplayGuard,
+    enrolling: Arc<Semaphore>,
+    window: WindowConfig,
+    active: AtomicUsize,
+    accepted: AtomicU64,
+    refused: AtomicU64,
+    /// Failures by kind since the last report.
+    failures: Mutex<BTreeMap<String, u64>>,
+}
+
+struct ActiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+enum Peer {
+    Device(Arc<Device>),
+    Enrolling([u8; 32]),
+}
+
+impl Server {
+    pub fn new(config: ServerConfig) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            registry: Registry::open(&config.database)?,
+            auth: Authenticator::default(),
+            keys: config.keys()?,
+            access: AccessPolicy::new(config.ipv6, config.allowed_ranges()?)?,
+            replays: ReplayGuard::new(),
+            enrolling: Arc::new(Semaphore::new(MAX_ENROLLING)),
+            window: WindowConfig { initial: WINDOW, max: WINDOW, budget: WindowBudget::new(TOTAL_WINDOWS) },
+            active: AtomicUsize::new(0),
+            accepted: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            failures: Mutex::default(),
+            config,
+        }))
+    }
+
+    pub fn listen(&self) -> io::Result<TcpListener> {
+        let addr = self.config.listen;
+        let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        socket.listen(4096)
+    }
+
+    /// Runs until `shutdown` of the registry is cancelled.
+    pub async fn run(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+        let control = bind_control(&self.config.control_socket())?;
+        tokio::spawn(self.clone().serve_control(control));
+        tokio::spawn(self.clone().report());
+        if self.registry.config().is_none() {
+            log::warn!("no configuration published yet; devices cannot sign in");
+        }
+        let shutdown = self.registry.shutdown().clone();
+        loop {
+            let accepted = tokio::select! {
+                accepted = listener.accept() => accepted,
+                () = shutdown.cancelled() => return Ok(()),
+            };
+            match accepted {
+                Ok((stream, _)) => {
+                    let server = self.clone();
+                    tokio::spawn(async move { server.handle(stream).await });
+                }
+                Err(err) => {
+                    // Typically out of descriptors; existing connections have to end first.
+                    log::error!("accept: {err}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    async fn handle(self: Arc<Self>, mut stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let _ = socket2::SockRef::from(&stream).set_tcp_user_timeout(Some(UNACKED_TIMEOUT));
+        let request = match timeout(REQUEST_TIMEOUT, http::read_request(&mut stream)).await {
+            Ok(Ok(request)) => request,
+            _ => return,
+        };
+        let accepted = (request.path == self.config.path)
+            .then_some(request.message1)
+            .flatten()
+            .and_then(|message1| self.authenticate(&message1));
+        let Some((peer, handshake)) = accepted else {
+            // One answer for every reason, so that nothing can be learned from it.
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            let _ = timeout(REQUEST_TIMEOUT, async {
+                stream.write_all(http::not_found().as_bytes()).await?;
+                stream.shutdown().await
+            })
+            .await;
+            return;
+        };
+        self.accepted.fetch_add(1, Ordering::Relaxed);
+        self.active.fetch_add(1, Ordering::Relaxed);
+        let _active = ActiveGuard(&self.active);
+        match peer {
+            Peer::Device(device) => {
+                let Some(_permit) = device.admit() else {
+                    return log::warn!("device {} has too many connections", device.id);
+                };
+                if device.seen()
+                    && let Err(err) = self.registry.db().touch_device(&device.id)
+                {
+                    log::error!("database: {err}");
+                }
+                tokio::select! {
+                    () = device.revoked.cancelled() => {}
+                    () = self.serve_device(stream, handshake, request.rest, &device) => {}
+                }
+            }
+            Peer::Enrolling(key) => {
+                let Ok(_permit) = self.enrolling.clone().try_acquire_owned() else { return };
+                let welcome = Welcome { ping_seconds: 0, config_version: self.registry.config_version() };
+                let conn = Conn::accept(stream, handshake, welcome, request.rest, self.window.clone()).await;
+                if let Ok(mut conn) = conn
+                    && let Err(err) = sessions::enroll(&self, &mut conn, key).await
+                {
+                    log::debug!("sign-in connection: {:?}", err.kind());
+                }
+            }
+        }
+    }
+
+    fn authenticate(&self, message1: &str) -> Option<(Peer, ServerHandshake)> {
+        let handshake = self.keys.iter().find_map(|key| ServerHandshake::accept(&key.private, message1).ok())?;
+        let peer = match self.registry.device(&handshake.device_key) {
+            Some(device) => Peer::Device(device),
+            None if handshake.hello.mode == Mode::Enroll => Peer::Enrolling(handshake.device_key),
+            None => return None,
+        };
+        self.replays.accept(handshake.replay_id, handshake.hello.timestamp).then_some((peer, handshake))
+    }
+
+    async fn serve_device(
+        self: &Arc<Self>,
+        stream: TcpStream,
+        mut handshake: ServerHandshake,
+        rest: Vec<u8>,
+        device: &Arc<Device>,
+    ) {
+        let hello = &mut handshake.hello;
+        let (mode, keep, target) = (hello.mode, hello.keep, hello.target.take());
+        let early = std::mem::take(&mut hello.early_data);
+        let ping_seconds = device.ping_seconds(hello.network, self.config.ping_seconds);
+        let welcome = Welcome { ping_seconds, config_version: self.registry.config_version() };
+        let conn = Conn::accept(stream, handshake, welcome, rest, self.window.clone()).await;
+        let Ok(mut conn) = conn else { return };
+        let conn = &mut conn;
+        let result = match mode {
+            Mode::Tcp => {
+                let Some(target) = target else { return };
+                let member = device.keepalive.join(keep, Duration::from_secs(ping_seconds.into()));
+                sessions::tcp(conn, &target, &early, &member, &self.access).await
+            }
+            Mode::Udp => sessions::udp(conn, &early, &self.access, self.config.ipv6).await,
+            Mode::Dns => sessions::dns(conn, &early, self.config.resolver, self.config.ipv6).await,
+            Mode::Probe => sessions::probe(conn, early).await,
+            Mode::Config => sessions::config(self, conn, early, device).await,
+            // A device that is signed in already has no reason to use this mode.
+            Mode::Enroll => Ok(()),
+        };
+        if let Err(err) = result {
+            *self.failures.lock().unwrap().entry(format!("{mode:?} {:?}", err.kind())).or_default() += 1;
+        }
+    }
+
+    async fn report(self: Arc<Self>) {
+        let mut last = (0, 0);
+        loop {
+            tokio::time::sleep(REPORT_INTERVAL).await;
+            let now = (self.accepted.load(Ordering::Relaxed), self.refused.load(Ordering::Relaxed));
+            if now != last {
+                let active = self.active.load(Ordering::Relaxed);
+                let failures = std::mem::take(&mut *self.failures.lock().unwrap());
+                log::info!(
+                    "{active} connections, {} new, {} refused, failures: {failures:?}",
+                    now.0 - last.0,
+                    now.1 - last.1
+                );
+                last = now;
+            }
+        }
+    }
+
+    /// Lets the command line tool apply its changes at once.
+    async fn serve_control(self: Arc<Self>, listener: UnixListener) {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut command = Vec::new();
+            let mut request = (&mut stream).take(64);
+            let read = request.read_to_end(&mut command);
+            if !matches!(timeout(Duration::from_secs(1), read).await, Ok(Ok(_))) || command != RELOAD {
+                continue;
+            }
+            let answer = match self.registry.reload() {
+                Ok(()) => "ok\n".to_owned(),
+                Err(err) => {
+                    log::error!("reload: {err}");
+                    format!("{err}\n")
+                }
+            };
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    }
+}
+
+fn bind_control(path: &Path) -> Result<UnixListener> {
+    // A socket left over from a crash blocks binding.
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Tells a running server to reload. `Ok(false)` means none is running.
+pub async fn notify(control_socket: &Path) -> Result<bool> {
+    let mut stream = match UnixStream::connect(control_socket).await {
+        Ok(stream) => stream,
+        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+            return Ok(false);
+        }
+        Err(err) => return Err(format!("{}: {err}", control_socket.display()).into()),
+    };
+    stream.write_all(RELOAD).await?;
+    stream.shutdown().await?;
+    let mut answer = String::new();
+    timeout(Duration::from_secs(10), stream.read_to_string(&mut answer)).await??;
+    if answer == "ok\n" { Ok(true) } else { Err(format!("server: {}", answer.trim()).into()) }
+}

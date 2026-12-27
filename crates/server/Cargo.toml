@@ -1,0 +1,29 @@
+[package]
+name = "tunnel-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+argon2.workspace = true
+atomic-waker.workspace = true
+clap = { version = "4", features = ["derive"] }
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
+getrandom.workspace = true
+libc.workspace = true
+log.workspace = true
+qrcode = { version = "0.14", default-features = false }
+rpassword = "7"
+rusqlite = { version = "0.40", features = ["bundled", "serialize"] }
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util.workspace = true
+toml = "0.9"
+tunnel-proto.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

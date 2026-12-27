@@ -1,0 +1,3 @@
+// The version comes from pubspec.yaml. Pods belong to the app only.
+#include? "../Flutter/Generated.xcconfig"
+#include? "../../apple/Signing.xcconfig"

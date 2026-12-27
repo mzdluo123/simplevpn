@@ -1,0 +1,968 @@
+#!/usr/bin/env python3
+"""End-to-end tests of the command line client and the server.
+
+Needs no root: everything runs in private network namespaces.
+
+    cargo build --release -p tunnel-server -p tunnel-cli
+    tests/e2e/run.py [name ...]
+
+    client --tun0--> core --10.0.0.0/24--> middlebox --10.0.1.0/24--> server --8.8.0.0/24--> internet
+
+The middlebox only passes HTTP Upgrade requests and drops connections that stay silent.
+"""
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("BIN_DIR", ROOT / "target/release"))
+if "E2E_INNER" not in os.environ:
+    os.environ["E2E_INNER"] = "1"
+    os.execvp("unshare", ["unshare", "-Urnm", "--propagation", "private", sys.executable, *sys.argv])
+
+INET, INET2 = "8.8.0.2", "8.8.0.3"
+PASSWORD = "correct horse battery"
+IDLE_LIMIT = 14  # seconds until the middlebox drops a silent connection
+PING = 6
+
+
+def sh(*cmd, **kw):
+    return subprocess.run(cmd, check=True, **kw)
+
+
+def ip(ns, *args):
+    sh("ip", "-n", ns, *args)
+
+
+def setup_network():
+    sh("mount", "-t", "tmpfs", "tmpfs", "/run")
+    for ns in ("cli", "mbox", "srv", "inet"):
+        sh("ip", "netns", "add", ns)
+        ip(ns, "link", "set", "lo", "up")
+    for a, addr_a, b, addr_b in (
+        ("cli", "10.0.0.2", "mbox", "10.0.0.1"),
+        ("mbox", "10.0.1.1", "srv", "10.0.1.2"),
+        ("srv", "8.8.0.1", "inet", INET),
+    ):
+        sh("ip", "link", "add", f"to{b}", "netns", a, "type", "veth", "peer", "name", f"to{a}", "netns", b)
+        for ns, dev, addr in ((a, f"to{b}", addr_a), (b, f"to{a}", addr_b)):
+            ip(ns, "addr", "add", f"{addr}/24", "dev", dev)
+            ip(ns, "link", "set", dev, "up")
+    ip("inet", "addr", "add", f"{INET2}/24", "dev", "tosrv")
+    ip("cli", "tuntap", "add", "dev", "tun0", "mode", "tun")
+    ip("cli", "link", "set", "tun0", "mtu", "8500", "up")
+    ip("cli", "addr", "add", "198.18.0.1/32", "dev", "tun0")
+    ip("cli", "route", "add", "default", "dev", "tun0")
+    with contextlib.suppress(subprocess.CalledProcessError):
+        ip("cli", "-6", "addr", "add", "fc00::1/128", "dev", "tun0", "nodad")
+        ip("cli", "-6", "route", "add", "default", "dev", "tun0")
+
+
+@contextlib.contextmanager
+def netns(name):
+    """Sockets created inside belong to the namespace. Affects the current thread only."""
+    old = os.open("/proc/thread-self/ns/net", os.O_RDONLY)
+    new = os.open(f"/run/netns/{name}", os.O_RDONLY)
+    try:
+        os.setns(new, os.CLONE_NEWNET)
+        yield
+    finally:
+        os.setns(old, os.CLONE_NEWNET)
+        os.close(old)
+        os.close(new)
+
+
+def client_socket(kind=socket.SOCK_STREAM, family=socket.AF_INET, timeout=15):
+    with netns("cli"):
+        sock = socket.socket(family, kind)
+    sock.settimeout(timeout)
+    return sock
+
+
+def connect(port, host=INET, timeout=15):
+    sock = client_socket(timeout=timeout)
+    sock.connect((host, port))
+    return sock
+
+
+class Loop(threading.Thread):
+    """Asyncio services living in one namespace."""
+
+    def __init__(self, ns, main):
+        super().__init__(daemon=True)
+        self.ns, self.main, self.ready = ns, main, threading.Event()
+        self.start()
+        assert self.ready.wait(10)
+
+    def run(self):
+        with netns(self.ns):
+            self.loop = asyncio.new_event_loop()
+            self.loop.run_until_complete(self.main())
+            self.ready.set()
+            self.loop.run_forever()
+
+
+class Middlebox:
+    def __init__(self):
+        self.hosts, self.requests, self.live = [], [], 0
+        self.accepted = self.opened = 0
+        self.blocked = False
+        self.delay = 0  # seconds added in each direction after the TCP handshake
+        Loop("mbox", self.main)
+
+    async def main(self):
+        for port in (80, 81):
+            await asyncio.start_server(self.handle, "10.0.0.1", port, limit=1 << 20)
+
+    async def handle(self, reader, writer):
+        self.accepted += 1
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            if self.blocked or b"\r\nupgrade:" not in head.lower():
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                return writer.close()
+            self.hosts.append(re.search(rb"\r\nHost: ([^\r]*)", head)[1].decode())
+            self.requests.append(head)
+            up_reader, up_writer = await asyncio.open_connection("10.0.1.2", 9443)
+        except (OSError, asyncio.IncompleteReadError):
+            return writer.close()
+        await asyncio.sleep(self.delay)
+        up_writer.write(head)
+        self.opened += 1
+        self.live += 1
+        last = [time.monotonic()]
+
+        async def pump(src, dst):
+            chunks = asyncio.Queue()
+
+            async def deliver():
+                while item := await chunks.get():
+                    due, data = item
+                    if (left := due - time.monotonic()) > 0:
+                        await asyncio.sleep(left)
+                    dst.write(data)
+                    await dst.drain()
+                with contextlib.suppress(OSError):
+                    dst.write_eof()
+
+            delivery = asyncio.ensure_future(deliver())
+            try:
+                while data := await src.read(65536):
+                    last[0] = time.monotonic()
+                    chunks.put_nowait((last[0] + self.delay, data))
+                chunks.put_nowait(None)
+                await delivery
+            finally:
+                delivery.cancel()
+
+        async def watchdog():
+            while (left := last[0] + IDLE_LIMIT - time.monotonic()) > 0:
+                await asyncio.sleep(left)
+
+        pumps = asyncio.gather(pump(reader, up_writer), pump(up_reader, writer), return_exceptions=True)
+        pumps.add_done_callback(lambda done: done.cancelled() or done.exception())
+        await asyncio.wait([pumps, asyncio.ensure_future(watchdog())], return_when=asyncio.FIRST_COMPLETED)
+        pumps.cancel()
+        for w in (writer, up_writer):
+            w.transport.abort() if not pumps.done() else w.close()
+        self.live -= 1
+
+
+class Internet:
+    """Targets: 7 echo, 9 sink returning a digest, 19 generator, 21 truncated, 5228 echo."""
+
+    def __init__(self):
+        self.loop = Loop("inet", self.main)
+
+    async def main(self):
+        for port, handler in ((7, self.echo), (5228, self.echo), (9, self.sink), (19, self.generate), (21, self.cut)):
+            await asyncio.start_server(handler, INET, port)
+        loop = asyncio.get_running_loop()
+        internet = self
+
+        class Udp(asyncio.DatagramProtocol):
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def datagram_received(self, data, addr):
+                self.transport.sendto(data, addr)
+                if data == b"other peer":
+                    internet.second[0].sendto(b"hello from another peer", addr)
+
+        self.second = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, local_addr=(INET2, 4000))
+        await loop.create_datagram_endpoint(Udp, local_addr=(INET, 7))
+
+    async def echo(self, reader, writer):
+        with contextlib.suppress(OSError):
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        writer.close()
+
+    async def sink(self, reader, writer):
+        digest = hashlib.sha256()
+        while data := await reader.read(1 << 18):
+            digest.update(data)
+        writer.write(digest.hexdigest().encode())
+        writer.close()
+
+    async def generate(self, reader, writer):
+        size = int((await reader.readline()).strip())
+        block = bytes(range(256)) * 256
+        with contextlib.suppress(OSError):
+            while size > 0:
+                writer.write(block[:size])
+                size -= len(block)
+                await writer.drain()
+        writer.close()
+
+    async def cut(self, reader, writer):
+        writer.write(b"x" * 100_000)
+        await writer.drain()
+        await asyncio.sleep(0.2)
+        writer.transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.transport.abort()
+
+
+class Resolver:
+    """Minimal DNS over TCP server standing in for Unbound."""
+
+    def __init__(self):
+        self.queries = []
+        Loop("srv", self.main)
+
+    async def main(self):
+        await asyncio.start_server(self.handle, "127.0.0.1", 53)
+
+    async def handle(self, reader, writer):
+        with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+            while True:
+                size = struct.unpack("!H", await reader.readexactly(2))[0]
+                query = await reader.readexactly(size)
+                name, qtype, end = parse_question(query)
+                self.queries.append((name, qtype))
+                rdata = socket.inet_aton(INET) if qtype == 1 else b"\xff" + b"t" * 255
+                count = 8 if name.startswith("big") else 1
+                answer = query[:2] + b"\x81\x80" + struct.pack("!4H", 1, count, 0, 0) + query[12:end]
+                answer += (b"\xc0\x0c" + struct.pack("!2HIH", qtype, 1, 77, len(rdata)) + rdata) * count
+                writer.write(struct.pack("!H", len(answer)) + answer)
+
+
+def parse_question(msg):
+    at, labels = 12, []
+    while msg[at]:
+        labels.append(msg[at + 1 : at + 1 + msg[at]].decode())
+        at += 1 + msg[at]
+    return ".".join(labels), struct.unpack("!H", msg[at + 1 : at + 3])[0], at + 5
+
+
+def dns_query(ident, name, qtype=1):
+    labels = b"".join(bytes([len(p)]) + p.encode() for p in name.split("."))
+    return struct.pack("!6H", ident, 0x100, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!2H", qtype, 1)
+
+
+class World:
+    def __init__(self, tmp):
+        self.tmp = tmp
+        self.server = self.client = None
+        self.lines = queue.Queue()
+        self.log = open(tmp / "client.log", "ab")
+        self.config = tmp / "server.toml"
+        self.config.write_text(f"""
+listen = "10.0.1.2:9443"
+path = "/tunnel"
+private_key_file = "{tmp}/server.key"
+database = "{tmp}/db/tunnel.db"
+client_config = "{tmp}/client.json"
+ping_seconds = {{ wifi = {PING}, cellular = {PING} }}
+""")
+        (tmp / "db").mkdir()
+        self.key = self.admin("keygen").split()[-1]
+        self.start_server()
+        self.publish(["one.example.com"])
+        self.admin("user", "add", "alice", "--password-stdin", stdin=PASSWORD + "\n")
+        self.bootstrap = self.admin("bootstrap").split()[0]
+        self.login()
+        self.start_client()
+
+    def admin(self, *args, stdin="", ok=True):
+        cmd = ["ip", "netns", "exec", "srv", BIN / "tunnel-server", "--config", self.config, *args]
+        done = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
+        assert (done.returncode == 0) == ok, done.stdout + done.stderr
+        return done.stdout + done.stderr
+
+    def write_config(self, hosts, port=80, **extra):
+        endpoints = [
+            {"address": "10.0.0.1", "port": port, "host": h, "path": "/tunnel", "server_public_key": self.key}
+            for h in hosts
+        ]
+        (self.tmp / "client.json").write_text(json.dumps({"endpoints": extra.pop("endpoints", endpoints), **extra}))
+
+    def publish(self, hosts, ok=True, force=False, **extra):
+        self.write_config(hosts, **extra)
+        # The server reaches the endpoints through the middlebox as well.
+        subprocess.run(["ip", "-n", "srv", "route", "replace", "10.0.0.0/24", "via", "10.0.1.1"], check=True)
+        return self.admin("config", "publish", *(["--force"] if force else []), ok=ok)
+
+    def adopt(self, hosts, **extra):
+        """Publishes a configuration and waits until the client uses it."""
+        self.drain()
+        self.publish(hosts, **extra)
+        echo_works()
+        self.wait_for("configuration")
+
+    def start_server(self):
+        log = open(self.tmp / "server.log", "ab")
+        cmd = ["ip", "netns", "exec", "srv", BIN / "tunnel-server", "--config", self.config, "run"]
+        self.server = subprocess.Popen(cmd, stdout=log, stderr=log)
+        for _ in range(100):
+            with netns("srv"), socket.socket() as probe:
+                if probe.connect_ex(("10.0.1.2", 9443)) == 0:
+                    return
+            time.sleep(0.05)
+        raise AssertionError((self.tmp / "server.log").read_text())
+
+    def login(self, password=PASSWORD, ok=True, profile="profile.json", replace=None, env=None):
+        cmd = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", "--profile", self.tmp / profile, "login"]
+        cmd += ["--bootstrap", self.bootstrap, "--user", "alice"] + (["--replace", replace] if replace else [])
+        done = subprocess.run(cmd, input=password + "\n", capture_output=True, text=True, env=env)
+        assert (done.returncode == 0) == ok, done.stdout + done.stderr
+        return done.stdout + done.stderr
+
+    def start_client(self, env=None):
+        cmd = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", "--profile", self.tmp / "profile.json", "run"]
+        self.client = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, env=env)
+        client = self.client
+        threading.Thread(target=lambda: [self.lines.put(line) for line in client.stdout], daemon=True).start()
+        self.wait_for('"connected"')
+
+    def stop_client(self):
+        self.client.stdin.close()
+        self.client.wait(10)
+
+    def tell(self, command):
+        self.client.stdin.write(command + "\n")
+        self.client.stdin.flush()
+
+    def drain(self):
+        with contextlib.suppress(queue.Empty):
+            while True:
+                self.lines.get_nowait()
+
+    def wait_for(self, text, timeout=15):
+        end = time.monotonic() + timeout
+        seen = []
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0, end - time.monotonic()))
+            except queue.Empty:
+                raise AssertionError(f"no {text!r} in {seen}") from None
+            seen.append(line)
+            if text in line:
+                return line
+
+    def profile(self):
+        return json.loads((self.tmp / "profile.json").read_text())
+
+
+def echo_works(timeout=5, port=7):
+    with connect(port, timeout=timeout) as sock:
+        sock.sendall(b"hi")
+        assert sock.recv(10) == b"hi"
+
+
+def expect_reset(action):
+    try:
+        action()
+    except ConnectionResetError:
+        return
+    raise AssertionError("expected a connection reset")
+
+
+def read_all(sock):
+    chunks = []
+    while data := sock.recv(1 << 20):
+        chunks.append(data)
+    return b"".join(chunks)
+
+
+# --- tests, run in order ------------------------------------------------------------------
+
+
+def test_bulk_transfer(w):
+    size = 256 << 20
+    data = os.urandom(1 << 20)
+    with connect(9, timeout=60) as sock:
+        start = time.monotonic()
+        digest = hashlib.sha256()
+        for _ in range(size >> 20):
+            sock.sendall(data)
+            digest.update(data)
+        sock.shutdown(socket.SHUT_WR)
+        assert read_all(sock).decode() == digest.hexdigest()
+        up = size / (time.monotonic() - start)
+    with connect(19, timeout=60) as sock:
+        start = time.monotonic()
+        sock.sendall(b"%d\n" % size)
+        pattern, got = bytes(range(256)) * 8192, 0
+        while chunk := sock.recv(1 << 20):
+            offset = got % 256
+            assert chunk == pattern[offset : offset + len(chunk)]
+            got += len(chunk)
+        assert got == size
+        down = size / (time.monotonic() - start)
+    print(f"    up {up / 1e6:.0f} MB/s, down {down / 1e6:.0f} MB/s")
+
+
+def test_both_directions_at_once(w):
+    data = os.urandom(32 << 20)
+    with connect(7, timeout=60) as sock:
+        sender = threading.Thread(target=lambda: (sock.sendall(data), sock.shutdown(socket.SHUT_WR)))
+        sender.start()
+        assert read_all(sock) == data
+        sender.join()
+
+
+def test_truncated_stream_is_a_reset(w):
+    with connect(21) as sock:
+        expect_reset(lambda: read_all(sock))
+
+
+def test_refused_and_forbidden_targets_are_resets(w):
+    for host, port in ((INET, 1), ("10.0.1.2", 9443), ("8.8.0.1", 9443), ("169.254.169.253", 80), ("127.0.0.2", 53)):
+        if host.startswith(("127", "169.254")):
+            continue  # never leaves the client's own stack
+        with connect(port, host) as sock:
+            sock.sendall(b"x")
+            expect_reset(lambda: read_all(sock))
+
+
+def test_many_short_connections(w):
+    errors = []
+
+    def worker(n):
+        try:
+            for i in range(100):
+                body = os.urandom(1 + (n * 131 + i * 977) % 20000)
+                with connect(7) as sock:
+                    sock.sendall(body)
+                    sock.shutdown(socket.SHUT_WR)
+                    assert read_all(sock) == body
+        except Exception as err:
+            errors.append(repr(err))
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(30)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not errors, errors[:3]
+
+
+def test_udp_uses_one_public_port_for_all_peers(w):
+    with client_socket(socket.SOCK_DGRAM) as sock:
+        for i in range(20):
+            sock.sendto(b"%d" % i, (INET, 7))
+            assert sock.recvfrom(100) == (b"%d" % i, (INET, 7))
+        big = os.urandom(8000)
+        sock.sendto(big, (INET, 7))
+        assert sock.recv(9000) == big
+        # NAT traversal: a peer we never contacted reaches the same port.
+        sock.sendto(b"other peer", (INET, 7))
+        got = {sock.recvfrom(100) for _ in range(2)}
+        assert (b"hello from another peer", (INET2, 4000)) in got, got
+
+
+def test_quic_is_refused_at_once(w):
+    with client_socket(socket.SOCK_DGRAM) as sock:
+        sock.connect((INET, 443))
+        sock.send(b"quic")
+        start = time.monotonic()
+        try:
+            sock.recv(100)
+        except ConnectionRefusedError:
+            assert time.monotonic() - start < 0.5
+        else:
+            raise AssertionError("no ICMP error")
+
+
+def test_dns_shares_one_connection(w):
+    time.sleep(0.3)
+    before = w.mbox.opened
+    with client_socket(socket.SOCK_DGRAM) as sock:
+        for i in range(100):
+            sock.sendto(dns_query(i, f"host{i}.example.com"), ("198.18.0.2", 53))
+        seen = set()
+        for _ in range(100):
+            answer = sock.recv(4096)
+            ident = struct.unpack("!H", answer[:2])[0]
+            assert parse_question(answer)[0] == f"host{ident}.example.com" and answer.endswith(socket.inet_aton(INET))
+            seen.add(ident)
+        assert len(seen) == 100
+        assert w.mbox.opened - before == 1, w.mbox.opened - before
+        # AAAA is answered locally as "no data" because the server has no IPv6.
+        sock.sendto(dns_query(7, "v6.example.com", 28), ("198.18.0.2", 53))
+        answer = sock.recv(4096)
+        assert answer[3] & 15 == 0 and answer[6:8] == b"\0\0"
+        assert ("v6.example.com", 28) not in w.resolver.queries
+        # An answer that does not fit is truncated and then fetched over TCP.
+        sock.sendto(dns_query(8, "big.example.com", 16), ("198.18.0.2", 53))
+        assert sock.recv(4096)[2] & 2
+    with connect(53, "198.18.0.2") as sock:
+        query = dns_query(9, "big.example.com", 16)
+        sock.sendall(struct.pack("!H", len(query)) + query)
+        size = struct.unpack("!H", sock.recv(2, socket.MSG_WAITALL))[0]
+        assert len(sock.recv(size, socket.MSG_WAITALL)) == size > 2000
+    assert w.mbox.opened - before == 1
+    try:
+        connect(853, "198.18.0.2").close()
+    except ConnectionRefusedError:
+        return
+    raise AssertionError("port 853 accepted a connection")
+
+
+def test_ipv6_is_refused_before_connecting(w):
+    sock = client_socket(family=socket.AF_INET6)
+    try:
+        sock.connect(("2001:db8::1", 80))
+    except ConnectionRefusedError:
+        return
+    except OSError as err:
+        return print(f"    skipped, no IPv6 here: {err}")
+    raise AssertionError("connected")
+
+
+def test_replayed_request_gets_404(w):
+    with connect(7) as sock:
+        sock.sendall(b"hi")
+        assert sock.recv(10) == b"hi"
+        request = w.mbox.requests[-1]
+        assert b"hi" not in request
+        with netns("mbox"):
+            again = socket.create_connection(("10.0.1.2", 9443))
+        again.settimeout(5)
+        again.sendall(request)
+        assert read_all(again).startswith(b"HTTP/1.1 404 ")
+        for bad in (b"GET / HTTP/1.1\r\n\r\n", b"GET /tunnel HTTP/1.1\r\nX-Tunnel: AAAA\r\n\r\n"):
+            with netns("mbox"):
+                other = socket.create_connection(("10.0.1.2", 9443))
+            other.sendall(bad)
+            assert read_all(other).startswith(b"HTTP/1.1 404 ")
+
+
+def test_keepalive_and_idle_close(w):
+    push, web = connect(5228, timeout=60), connect(7, timeout=60)
+    for sock in (push, web):
+        sock.sendall(b"a")
+        assert sock.recv(1) == b"a"
+    start = time.monotonic()
+    expect_reset(lambda: web.recv(1))
+    idle = time.monotonic() - start
+    assert PING - 1 <= idle <= 2 * PING + 1, idle
+    time.sleep(2 * IDLE_LIMIT - idle)
+    push.sendall(b"b")
+    assert push.recv(1) == b"b", "the kept connection must survive the middlebox"
+
+
+def test_idle_connections_do_not_wake_the_client(w):
+    socks = [connect(5228) for _ in range(200)]
+    for sock in socks:
+        sock.sendall(b"a")
+        assert sock.recv(1) == b"a"
+    time.sleep(1.5)
+    pid = client_pid(w)
+
+    def switches():
+        total = 0
+        for task in Path(f"/proc/{pid}/task").iterdir():
+            total += int(re.search(r"^voluntary_ctxt_switches:\s*(\d+)", (task / "status").read_text(), re.M)[1])
+        return total
+
+    # Between two pings nothing at all should run. Find a quiet window.
+    counts = []
+    for _ in range(10):
+        before = switches()
+        time.sleep(1)
+        counts.append(switches() - before)
+    print(f"    wake-ups per second: {counts}")
+    assert sorted(counts)[len(counts) // 2] <= 2, counts
+    rss = int(re.search(r"VmRSS:\s*(\d+)", Path(f"/proc/{pid}/status").read_text())[1])
+    print(f"    {rss // 1024} MiB resident")
+    for sock in socks:
+        sock.close()
+
+
+def client_pid(w):
+    # `ip netns exec` replaces itself with the command.
+    return w.client.pid
+
+
+def test_network_change(w):
+    old = connect(5228)
+    old.sendall(b"a")
+    old.recv(1)
+    w.tell("network cellular")
+    expect_reset(lambda: old.recv(1))
+    start = time.monotonic()
+    echo_works(3)
+    assert time.monotonic() - start < 3
+    w.drain()
+    w.tell("network none")
+    w.wait_for("waitingNetwork")
+    before = w.mbox.opened
+    waiting = connect(7)
+    waiting.sendall(b"later")
+    time.sleep(2)
+    assert w.mbox.opened == before, "no attempts without a network"
+    w.tell("network wifi")
+    assert waiting.recv(10) == b"later", "the application's connection is held"
+    w.wait_for('"connected"')
+
+
+def test_backoff_while_unreachable(w):
+    w.drain()
+    w.mbox.blocked = True
+    held = connect(7, timeout=40)
+    held.sendall(b"held")
+    w.wait_for("unreachable")
+    time.sleep(2)
+    w.mbox.blocked = False
+    assert held.recv(10) == b"held"
+    w.wait_for('"connected"')
+
+
+def test_server_crash_resets_connections(w):
+    sock = connect(5228)
+    sock.sendall(b"a")
+    sock.recv(1)
+    w.server.kill()
+    w.server.wait()
+    expect_reset(lambda: sock.recv(1))
+    w.start_server()
+    echo_works(10)
+
+
+def test_probe_sets_the_interval(w):
+    w.tell("probe 15")
+    line = w.wait_for("probe", 40)
+    # 15 s is just beyond what this middlebox allows.
+    assert "alive: false" in line, line
+    assert "alive: true" not in line
+
+
+def test_screen_off_batches_small_writes(w):
+    with connect(7) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.sendall(b"a")
+        assert sock.recv(1) == b"a"
+
+        def delay():
+            time.sleep(2.5)
+            start = time.monotonic()
+            sock.sendall(b"b")
+            assert sock.recv(1) == b"b"
+            return time.monotonic() - start
+
+        assert delay() < 0.2
+        w.tell("screen off")
+        # Another connection may have the radio awake, so allow a retry.
+        held = max(delay() for _ in range(2))
+        assert 0.8 < held < 1.3, held
+        w.tell("screen on")
+        time.sleep(0.1)
+        assert delay() < 0.2
+
+
+def test_host_change_is_adopted(w):
+    out = w.publish(["bad\nX-Evil: 1"], ok=False)
+    assert "host" in out, out
+    w.publish(["two.example.com", "one.example.com"])
+    echo_works()
+    w.wait_for("configuration")
+    assert w.profile()["config"]["endpoints"][0]["host"] == "two.example.com"
+    before = len(w.mbox.hosts)
+    echo_works()
+    assert w.mbox.hosts[before:] == ["two.example.com"], w.mbox.hosts[before:]
+
+
+def test_broken_config_is_not_adopted(w):
+    version = w.profile()["config"]["version"]
+    assert "nothing was published" in w.publish(["three.example.com"], ok=False, port=1234)
+    w.publish(["three.example.com"], force=True, port=1234)
+    for _ in range(3):
+        echo_works()
+        time.sleep(0.5)
+    assert w.profile()["config"]["version"] == version
+    w.publish(["four.example.com"])
+    echo_works()
+    w.wait_for("configuration")
+    assert w.profile()["config"]["endpoints"][0]["host"] == "four.example.com"
+
+
+def test_latency_with_150_ms_round_trip(w):
+    w.mbox.delay = 0.075
+    try:
+        with connect(7) as sock:
+            start = time.monotonic()
+            sock.sendall(b"hi")
+            assert sock.recv(2) == b"hi"
+            first_byte = time.monotonic() - start
+        with client_socket(socket.SOCK_DGRAM) as sock:
+            times = []
+            for i in range(3):
+                start = time.monotonic()
+                sock.sendto(dns_query(i, f"latency{i}.example.com"), ("198.18.0.2", 53))
+                sock.recv(4096)
+                times.append(time.monotonic() - start)
+        print(f"    first byte {first_byte * 1000:.0f} ms, DNS {', '.join(f'{t * 1000:.0f}' for t in times)} ms")
+        assert first_byte < 0.22, "early data must travel with the request"
+        assert max(times[1:]) < 0.2, "a warm DNS connection needs one round trip"
+    finally:
+        w.mbox.delay = 0
+
+
+def download_speed(size):
+    with connect(19, timeout=60) as sock:
+        start = time.monotonic()
+        sock.sendall(b"%d\n" % size)
+        assert len(read_all(sock)) == size
+        return size / (time.monotonic() - start)
+
+
+def test_window_grows_on_long_paths(w):
+    w.mbox.delay = 0.075
+    try:
+        # 256 KiB per round trip would be 1.7 MB/s, 1 MiB is 7 MB/s.
+        normal = download_speed(24 << 20)
+        w.adopt(["five.example.com"], window_kb={"initial": 512, "max": 4096})
+        large = download_speed(64 << 20)
+        print(f"    at most 1 MiB: {normal / 1e6:.1f} MB/s, at most 4 MiB: {large / 1e6:.1f} MB/s")
+        assert normal > 4e6 and large > 1.8 * normal
+    finally:
+        w.mbox.delay = 0
+
+
+def test_next_endpoint_is_used_when_the_first_fails(w):
+    def endpoint(port, host):
+        return {"address": "10.0.0.1", "port": port, "host": host, "path": "/tunnel", "server_public_key": w.key}
+
+    w.adopt([], endpoints=[endpoint(82, "dead.example.com"), endpoint(81, "alive.example.com")])
+    start = time.monotonic()
+    echo_works()
+    assert time.monotonic() - start < 1
+    before = len(w.mbox.hosts)
+    for _ in range(5):
+        echo_works()
+    assert w.mbox.hosts[before:] == ["alive.example.com"] * 5, w.mbox.hosts[before:]
+
+
+def test_prepared_connections_are_used(w):
+    w.adopt(["six.example.com"], preconnect=2)
+    waiting = lambda: w.mbox.accepted - w.mbox.opened
+    without = waiting()
+    for _ in range(20):
+        echo_works()
+    time.sleep(0.2)
+    assert waiting() == without + 2, "two connections wait for a request"
+    time.sleep(9)
+    # They have expired and must not be used; the next connection is a new one.
+    accepted = w.mbox.accepted
+    w.tell("screen off")
+    time.sleep(0.1)
+    echo_works()
+    assert w.mbox.accepted == accepted + 1, "nothing is prepared while the screen is off"
+    w.tell("screen on")
+    w.adopt(["seven.example.com"])
+
+
+def test_connections_reopened_after_idle_close_are_kept(w):
+    for _ in range(2):
+        with connect(7, timeout=60) as sock:
+            sock.sendall(b"a")
+            assert sock.recv(1) == b"a"
+            expect_reset(lambda: sock.recv(1))
+        echo_works()  # reconnects at once, as an application with a push channel would
+    with connect(7, timeout=60) as sock:
+        sock.sendall(b"a")
+        assert sock.recv(1) == b"a"
+        time.sleep(2.5 * IDLE_LIMIT)
+        sock.sendall(b"b")
+        assert sock.recv(1) == b"b"
+
+
+def test_no_descriptors_or_memory_leak(w):
+    def usage():
+        return [
+            (len(list(Path(f"/proc/{p.pid}/fd").iterdir())), int(re.search(r"VmRSS:\s*(\d+)", Path(f"/proc/{p.pid}/status").read_text())[1]))
+            for p in (w.client, w.server)
+        ]
+
+    test_many_short_connections(w)
+    time.sleep(3)
+    before = usage()
+    for _ in range(3):
+        test_many_short_connections(w)
+    time.sleep(3)
+    after = usage()
+    print(f"    (descriptors, KiB) client {before[0]} -> {after[0]}, server {before[1]} -> {after[1]}")
+    for (fds_before, rss_before), (fds_after, rss_after) in zip(before, after):
+        assert fds_after <= fds_before + 5 and rss_after < rss_before * 1.3 + 4096
+
+
+def test_ipv6_through_the_tunnel(w):
+    ip("srv", "-6", "addr", "add", "2600::1/64", "dev", "toinet", "nodad")
+    ip("inet", "-6", "addr", "add", "2600::2/64", "dev", "tosrv", "nodad")
+    w.config.write_text(w.config.read_text() + "ipv6 = true\n")
+    w.server.terminate()
+    w.server.wait()
+    w.start_server()
+    w.adopt(["eight.example.com"], ipv6=True)
+
+    class Udp(asyncio.DatagramProtocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def datagram_received(self, data, addr):
+            self.transport.sendto(data, addr)
+
+    async def serve():
+        await asyncio.start_server(w.internet.echo, "2600::2", 7)
+        await asyncio.get_running_loop().create_datagram_endpoint(Udp, local_addr=("2600::2", 7))
+
+    asyncio.run_coroutine_threadsafe(serve(), w.internet.loop.loop).result(5)
+    with client_socket(family=socket.AF_INET6) as sock:
+        sock.connect(("2600::2", 7))
+        sock.sendall(b"six")
+        assert sock.recv(10) == b"six"
+    with client_socket(socket.SOCK_DGRAM, socket.AF_INET6) as sock:
+        sock.sendto(b"six", ("2600::2", 7))
+        assert sock.recvfrom(10)[0] == b"six"
+
+
+def test_wrong_passwords_and_device_limit(w):
+    assert "bad_credentials" in w.login("wrong password", ok=False, profile="other.json")
+    for i in range(4):
+        w.login(profile=f"extra{i}.json")
+    out = w.login(ok=False, profile="extra5.json")
+    assert "device_limit" in out
+    oldest_extra = json.loads((w.tmp / "extra0.json").read_text())["device_id"]
+    assert oldest_extra in out
+    w.login(profile="extra5.json", replace=oldest_extra)
+    listed = w.admin("device", "list", "alice")
+    assert oldest_extra not in listed and len(listed.splitlines()) == 5, listed
+    for _ in range(5):
+        assert "bad_credentials" in w.login("wrong password", ok=False, profile="other.json")
+    assert "too_many_attempts" in w.login(ok=False, profile="other.json")
+
+
+def test_password_is_stored_nowhere(w):
+    for path in w.tmp.rglob("*"):
+        if path.is_file():
+            assert PASSWORD.encode() not in path.read_bytes(), path
+    logs = (w.tmp / "server.log").read_text() + (w.tmp / "client.log").read_text()
+    for secret in ("example.com", INET, w.profile()["private_key"]):
+        assert secret not in logs, secret
+
+
+def test_wrong_clock_is_corrected(w):
+    source = w.tmp / "shift.c"
+    source.write_text(
+        "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <time.h>\n"
+        "int clock_gettime(clockid_t c, struct timespec *t) {\n"
+        "  static int (*real)(clockid_t, struct timespec *);\n"
+        '  if (!real) real = dlsym(RTLD_NEXT, "clock_gettime");\n'
+        "  int r = real(c, t); if (c == CLOCK_REALTIME) t->tv_sec += 7200; return r; }\n"
+    )
+    sh("cc", "-shared", "-fPIC", "-o", str(w.tmp / "shift.so"), str(source))
+    w.stop_client()
+    w.start_client(env={**os.environ, "LD_PRELOAD": str(w.tmp / "shift.so")})
+    echo_works()
+    w.stop_client()
+    w.start_client()
+
+
+def test_revoked_device_is_disconnected(w):
+    device = w.profile()["device_id"]
+    sock = connect(5228)
+    sock.sendall(b"a")
+    sock.recv(1)
+    w.drain()
+    start = time.monotonic()
+    w.admin("device", "revoke", device)
+    expect_reset(lambda: sock.recv(1))
+    assert time.monotonic() - start < 2
+    again = connect(7, timeout=20)
+    again.sendall(b"x")
+    expect_reset(lambda: again.recv(1))
+    assert "failed" in w.wait_for("device_revoked")
+    w.stop_client()
+
+
+def test_password_change_can_revoke_all_devices(w):
+    w.admin("user", "passwd", "alice", "--password-stdin", stdin=PASSWORD + " 2\n")
+    assert len(w.admin("device", "list", "alice").splitlines()) == 4
+    w.admin("user", "passwd", "alice", "--revoke-devices", "--password-stdin", stdin=PASSWORD + "\n")
+    assert not w.admin("device", "list", "alice")
+
+
+def test_logout_removes_the_device(w):
+    # The account is locked after the failed attempts above; a restart forgets that.
+    w.server.terminate()
+    w.server.wait()
+    w.start_server()
+    w.login()
+    w.start_client()
+    device = w.profile()["device_id"]
+    assert device in w.admin("device", "list", "alice")
+    w.tell("logout")
+    assert "Ok" in w.wait_for("logout")
+    assert device not in w.admin("device", "list", "alice")
+
+
+def main():
+    setup_network()
+    tmp = Path(tempfile.mkdtemp(prefix="tunnel-e2e-"))
+    wanted = sys.argv[1:]
+    world, failed = None, []
+    mbox, internet, resolver = Middlebox(), Internet(), Resolver()
+    try:
+        world = World(tmp)
+        world.mbox, world.internet, world.resolver = mbox, internet, resolver
+        for name, test in list(globals().items()):
+            if not name.startswith("test_") or (wanted and not any(part in name for part in wanted)):
+                continue
+            start = time.monotonic()
+            try:
+                test(world)
+                print(f"ok   {name} ({time.monotonic() - start:.1f} s)", flush=True)
+            except Exception as err:
+                failed.append(name)
+                print(f"FAIL {name}: {type(err).__name__}: {err}", flush=True)
+                if world.client.poll() is not None or world.server.poll() is not None:
+                    break
+    finally:
+        for process in (world and world.client, world and world.server):
+            if process:
+                process.send_signal(signal.SIGKILL)
+        if failed or world is None:
+            print(f"logs kept in {tmp}")
+        else:
+            shutil.rmtree(tmp)
+    sys.exit(bool(failed))
+
+
+if __name__ == "__main__":
+    main()

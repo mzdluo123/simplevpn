@@ -1,0 +1,8 @@
+[Unit]
+Description=Encrypted backup of the tunnel server
+
+[Service]
+Type=oneshot
+# TUNNEL_BACKUP_RECIPIENT=age1…
+EnvironmentFile=/etc/tunnel/backup.env
+ExecStart=/usr/local/bin/tunnel-backup.sh ${TUNNEL_BACKUP_RECIPIENT} /var/backups/tunnel
