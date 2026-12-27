@@ -7,7 +7,11 @@ use std::{
 };
 
 use tokio_util::sync::CancellationToken;
-use tunnel_proto::{ClientConfig, handshake::MAX_CLOCK_SKEW, http::unix_now};
+use tunnel_proto::{
+    ClientConfig,
+    handshake::{MAX_CLOCK_SKEW, SessionId},
+    http::unix_now,
+};
 
 use crate::{Result, db::Database, device::Device};
 
@@ -94,8 +98,8 @@ pub struct ReplayGuard {
 struct Seen {
     /// Messages of the current and the previous period. Each period covers the whole time in
     /// which a message stays valid.
-    current: HashSet<[u8; 32]>,
-    previous: HashSet<[u8; 32]>,
+    current: HashSet<SessionId>,
+    previous: HashSet<SessionId>,
     period_start: u64,
 }
 
@@ -107,11 +111,11 @@ impl ReplayGuard {
         Self { started: now, seen: Mutex::new(Seen { period_start: now, ..Seen::default() }) }
     }
 
-    pub fn accept(&self, id: [u8; 32], timestamp: u64) -> bool {
+    pub fn accept(&self, id: SessionId, timestamp: u64) -> bool {
         self.accept_at(id, timestamp, unix_now())
     }
 
-    fn accept_at(&self, id: [u8; 32], timestamp: u64, now: u64) -> bool {
+    fn accept_at(&self, id: SessionId, timestamp: u64, now: u64) -> bool {
         // Clients correct their clock to the `Date` header, which has whole seconds.
         if timestamp.abs_diff(now) > MAX_CLOCK_SKEW || timestamp + 2 < self.started {
             return false;
@@ -141,11 +145,11 @@ mod tests {
         let start = guard.started;
         // Sent by a client whose clock is ahead, so it stays valid longest.
         let (sent, stamp) = (start + PERIOD - 1, start + PERIOD - 1 + MAX_CLOCK_SKEW);
-        assert!(guard.accept_at([1; 32], stamp, sent));
+        assert!(guard.accept_at([1; 16], stamp, sent));
         for now in sent..=stamp + MAX_CLOCK_SKEW + 1 {
-            assert!(!guard.accept_at([1; 32], stamp, now), "{}", now - sent);
+            assert!(!guard.accept_at([1; 16], stamp, now), "{}", now - sent);
             // Other traffic rotates the periods.
-            let mut id = [0; 32];
+            let mut id = [0; 16];
             id[..8].copy_from_slice(&now.to_be_bytes());
             assert!(guard.accept_at(id, now, now));
         }
@@ -155,9 +159,9 @@ mod tests {
     fn wrong_clocks_and_messages_from_before_the_start_are_refused() {
         let guard = ReplayGuard::new();
         let now = guard.started + 5;
-        assert!(!guard.accept_at([1; 32], now - MAX_CLOCK_SKEW - 1, now));
-        assert!(!guard.accept_at([1; 32], now + MAX_CLOCK_SKEW + 1, now));
-        assert!(!guard.accept_at([1; 32], guard.started - 3, now));
-        assert!(guard.accept_at([1; 32], now, now));
+        assert!(!guard.accept_at([1; 16], now - MAX_CLOCK_SKEW - 1, now));
+        assert!(!guard.accept_at([1; 16], now + MAX_CLOCK_SKEW + 1, now));
+        assert!(!guard.accept_at([1; 16], guard.started - 3, now));
+        assert!(guard.accept_at([1; 16], now, now));
     }
 }

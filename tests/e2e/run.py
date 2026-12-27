@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end tests of the command line client and the server.
 
-Needs no root: everything runs in private network namespaces.
+Needs no root: everything runs in private network namespaces, so the tests run in parallel, each
+with a client and a server of its own.
 
     cargo build --release -p tunnel-server -p tunnel-cli
     tests/e2e/run.py [name ...]
@@ -12,6 +13,7 @@ The middlebox only passes HTTP Upgrade requests and drops connections that stay 
 """
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import json
@@ -28,13 +30,12 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("BIN_DIR", ROOT / "target/release"))
-if "E2E_INNER" not in os.environ:
-    os.environ["E2E_INNER"] = "1"
-    os.execvp("unshare", ["unshare", "-Urnm", "--propagation", "private", sys.executable, *sys.argv])
 
 INET, INET2 = "8.8.0.2", "8.8.0.3"
 PASSWORD = "correct horse battery"
@@ -387,6 +388,25 @@ def echo_works(timeout=5, port=7):
         assert sock.recv(10) == b"hi"
 
 
+def is_resumed(request):
+    """Whether the connection used the keys of an earlier handshake."""
+    message = re.search(rb"X-Tunnel: (\S+)", request)[1]
+    return {1: False, 2: True}[base64.urlsafe_b64decode(message[:4])[0]]
+
+
+@contextlib.contextmanager
+def round_trip(ms):
+    """Delays every packet between client and middlebox, including TCP handshakes."""
+    links = (("cli", "tombox"), ("mbox", "tocli"))
+    for ns, dev in links:
+        sh("ip", "netns", "exec", ns, "tc", "qdisc", "add", "dev", dev, "root", "netem", "delay", f"{ms / 2}ms")
+    try:
+        yield
+    finally:
+        for ns, dev in links:
+            sh("ip", "netns", "exec", ns, "tc", "qdisc", "del", "dev", dev, "root")
+
+
 def expect_reset(action):
     try:
         action()
@@ -550,13 +570,16 @@ def test_replayed_request_gets_404(w):
     with connect(7) as sock:
         sock.sendall(b"hi")
         assert sock.recv(10) == b"hi"
-        request = w.mbox.requests[-1]
-        assert b"hi" not in request
-        with netns("mbox"):
-            again = socket.create_connection(("10.0.1.2", 9443))
-        again.settimeout(5)
-        again.sendall(request)
-        assert read_all(again).startswith(b"HTTP/1.1 404 ")
+        assert b"hi" not in w.mbox.requests[-1]
+        # The last of each kind.
+        requests = {is_resumed(request): request for request in w.mbox.requests}
+        assert len(requests) == 2
+        for request in requests.values():
+            with netns("mbox"):
+                again = socket.create_connection(("10.0.1.2", 9443))
+            again.settimeout(5)
+            again.sendall(request)
+            assert read_all(again).startswith(b"HTTP/1.1 404 ")
         for bad in (b"GET / HTTP/1.1\r\n\r\n", b"GET /tunnel HTTP/1.1\r\nX-Tunnel: AAAA\r\n\r\n"):
             with netns("mbox"):
                 other = socket.create_connection(("10.0.1.2", 9443))
@@ -770,23 +793,78 @@ def test_next_endpoint_is_used_when_the_first_fails(w):
     assert w.mbox.hosts[before:] == ["alive.example.com"] * 5, w.mbox.hosts[before:]
 
 
-def test_prepared_connections_are_used(w):
-    w.adopt(["six.example.com"], preconnect=2)
-    waiting = lambda: w.mbox.accepted - w.mbox.opened
-    without = waiting()
-    for _ in range(20):
+def test_connections_share_the_keys_of_one_handshake(w):
+    echo_works()
+    before = len(w.mbox.requests)
+    for _ in range(30):
         echo_works()
+    w.tell("network cellular")
+    echo_works()
+    w.tell("network wifi")
+    echo_works()
+    kinds = [is_resumed(request) for request in w.mbox.requests[before:]]
+    assert len(kinds) >= 32
+    # The session may have reached its age limit in between.
+    assert kinds.count(False) <= 1, kinds
+
+    # A new server process does not know the session. The application must not notice.
+    w.drain()
+    w.server.kill()
+    w.server.wait()
+    w.start_server()
+    before = len(w.mbox.requests)
+    echo_works()
+    echo_works()
+    kinds = [is_resumed(request) for request in w.mbox.requests[before:]]
+    assert kinds[:2] == [True, False] and kinds[-1], kinds
+
+
+def test_dns_query_prepares_a_connection(w):
+    w.adopt(["six.example.com"], preconnect=3)
+    lookups = client_socket(socket.SOCK_DGRAM)
+
+    def lookup(kind=1):
+        start = time.monotonic()
+        lookups.sendto(dns_query(lookup.count, f"page{lookup.count}.example.com", kind), ("198.18.0.2", 53))
+        lookup.count += 1
+        lookups.recv(4096)
+        return time.monotonic() - start
+
+    def first_byte():
+        start = time.monotonic()
+        echo_works()
+        return time.monotonic() - start
+
+    lookup.count = 0
+    text = 16  # not followed by a connection
+    lookup(text)
+    echo_works()
+    with round_trip(150):
+        without = [first_byte() for _ in range(5)]
+        accepted = w.mbox.accepted
+        queries, prepared = zip(*[(lookup(), first_byte()) for _ in range(5)])
+        assert w.mbox.accepted == accepted + 5, "every prepared connection was used"
+    show = lambda times: " ".join(f"{t * 1000:.0f}" for t in sorted(times))
+    print(f"    150 ms round trip: first byte after {show(without)} ms, with a query before {show(prepared)} ms")
+    print(f"    the queries took {show(queries)} ms")
+    assert 0.29 < sorted(without)[2] < 0.35 and sorted(prepared)[2] < 0.2 and sorted(queries)[2] < 0.2
+
+    # Applications also look up names they never connect to.
+    accepted = w.mbox.accepted
+    for _ in range(10):
+        lookup()
     time.sleep(0.2)
-    assert waiting() == without + 2, "two connections wait for a request"
+    assert w.mbox.accepted == accepted + 3, "the number of unused connections is limited"
     time.sleep(9)
     # They have expired and must not be used; the next connection is a new one.
-    accepted = w.mbox.accepted
+    echo_works()
+    assert w.mbox.accepted == accepted + 4
     w.tell("screen off")
     time.sleep(0.1)
-    echo_works()
-    assert w.mbox.accepted == accepted + 1, "nothing is prepared while the screen is off"
+    lookup()
+    time.sleep(0.2)
+    assert w.mbox.accepted == accepted + 4, "nothing is prepared while the screen is off"
     w.tell("screen on")
-    w.adopt(["seven.example.com"])
 
 
 def test_connections_reopened_after_idle_close_are_kept(w):
@@ -799,7 +877,7 @@ def test_connections_reopened_after_idle_close_are_kept(w):
     with connect(7, timeout=60) as sock:
         sock.sendall(b"a")
         assert sock.recv(1) == b"a"
-        time.sleep(2.5 * IDLE_LIMIT)
+        time.sleep(1.5 * IDLE_LIMIT)
         sock.sendall(b"b")
         assert sock.recv(1) == b"b"
 
@@ -952,25 +1030,36 @@ def test_logout_removes_the_device(w):
     assert device not in w.admin("device", "list", "alice")
 
 
-def main():
+# These build on each other and share one client and server.
+ACCOUNTS = [
+    test_wrong_passwords_and_device_limit,
+    test_password_is_stored_nowhere,
+    test_wrong_clock_is_corrected,
+    test_administration_survives_running_out_of_descriptors,
+    test_revoked_device_is_disconnected,
+    test_password_change_can_revoke_all_devices,
+    test_logout_removes_the_device,
+]
+
+
+def run_group(names):
+    """Runs tests one after another. Called in namespaces of its own."""
     setup_network()
     tmp = Path(tempfile.mkdtemp(prefix="tunnel-e2e-"))
-    wanted = sys.argv[1:]
     world, failed = None, []
     mbox, internet, resolver = Middlebox(), Internet(), Resolver()
     try:
         world = World(tmp)
         world.mbox, world.internet, world.resolver = mbox, internet, resolver
-        for name, test in list(globals().items()):
-            if not name.startswith("test_") or (wanted and not any(part in name for part in wanted)):
-                continue
+        for name in names:
             start = time.monotonic()
             try:
-                test(world)
+                globals()[name](world)
                 print(f"ok   {name} ({time.monotonic() - start:.1f} s)", flush=True)
             except Exception as err:
                 failed.append(name)
-                print(f"FAIL {name}: {type(err).__name__}: {err}", flush=True)
+                line = traceback.extract_tb(err.__traceback__)[1].lineno
+                print(f"FAIL {name}, line {line}: {type(err).__name__}: {err}", flush=True)
                 if world.client.poll() is not None or world.server.poll() is not None:
                     break
     finally:
@@ -984,5 +1073,29 @@ def main():
     sys.exit(bool(failed))
 
 
+def main():
+    wanted = sys.argv[1:]
+    tests = [name for name in globals() if name.startswith("test_")]
+    accounts = [test.__name__ for test in ACCOUNTS]
+    groups = [[name] for name in tests if name not in accounts] + [accounts]
+    groups = [[name for name in group if not wanted or any(part in name for part in wanted)] for group in groups]
+
+    def start(names):
+        command = ["unshare", "-Urnm", "--propagation", "private", sys.executable, __file__, *names]
+        env = {**os.environ, "E2E_INNER": "1"}
+        return subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    began, failures = time.monotonic(), 0
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for done in as_completed([pool.submit(start, group) for group in groups if group]):
+            print(done.result().stdout, end="", flush=True)
+            failures += done.result().returncode != 0
+    print(f"{'FAILED' if failures else 'all passed'} in {time.monotonic() - began:.0f} s")
+    sys.exit(bool(failures))
+
+
 if __name__ == "__main__":
-    main()
+    if "E2E_INNER" in os.environ:
+        run_group(sys.argv[1:])
+    else:
+        main()

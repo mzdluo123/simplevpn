@@ -77,10 +77,6 @@ impl SendGate {
         }
     }
 
-    pub fn recently_active(&self, within: Duration) -> bool {
-        self.now_ms().saturating_sub(self.last_activity_ms.load(Ordering::Relaxed)) < within.as_millis() as u64
-    }
-
     fn may_send(&self, pending: usize) -> bool {
         !self.batching.load(Ordering::SeqCst)
             || pending > BULK

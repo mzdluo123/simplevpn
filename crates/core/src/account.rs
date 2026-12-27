@@ -8,7 +8,7 @@ use tunnel_proto::{
     Bootstrap, Conn, Endpoint, Hello, Mode, Network, WindowBudget, WindowConfig,
     config::encode_key,
     conn::{INITIAL_WINDOW, OpenError},
-    handshake::generate_keypair,
+    handshake::{Credentials, generate_keypair},
     messages::{DeviceSummary, EnrollRequest, EnrollResponse, MAX_BODY},
 };
 use zeroize::Zeroizing;
@@ -66,7 +66,7 @@ async fn open(endpoint: &Endpoint, key: &[u8; 32], hook: &SocketHook) -> Result<
         let window =
             WindowConfig { initial: INITIAL_WINDOW, max: INITIAL_WINDOW, budget: WindowBudget::new(INITIAL_WINDOW) };
         let stream = connect(endpoint, hook).await?;
-        match shake_hands(stream, endpoint, key, &hello, window).await {
+        match shake_hands(stream, endpoint, Credentials::Device(key), &hello, window).await {
             Ok((conn, _)) => return Ok(conn),
             Err(OpenError::Refused { status: 404, date: Some(date) })
                 if offset == 0 && clock_offset(date).abs() >= 2 =>

@@ -12,6 +12,7 @@ pub mod device;
 pub mod keepalive;
 pub mod publish;
 pub mod registry;
+mod resumption;
 pub mod server;
 mod sessions;
 

@@ -147,7 +147,8 @@ pub struct ClientConfig {
     pub keep_ports: BTreeSet<u16>,
     pub window_kb: WindowKb,
     pub min_app_version: String,
-    /// Idle TCP connections prepared while the screen is on. Costs power, so off by default.
+    /// While the screen is on, a DNS query prepares a TCP connection for the one that usually
+    /// follows. This many may wait unused; 0 turns it off.
     pub preconnect: u8,
 }
 
@@ -161,7 +162,7 @@ impl Default for ClientConfig {
             keep_ports: BTreeSet::from([5223, 5228, 5229, 5230]),
             window_kb: WindowKb::default(),
             min_app_version: "1.0.0".into(),
-            preconnect: 0,
+            preconnect: 3,
         }
     }
 }

@@ -2,6 +2,7 @@
 //! apart from restoring the query ID.
 
 pub const HEADER_LEN: usize = 12;
+const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
 const FLAG_QR: u8 = 0x80;
@@ -44,6 +45,11 @@ fn question_end(msg: &[u8]) -> Option<usize> {
     }
     let end = skip_name(msg, HEADER_LEN)? + 4;
     (msg.len() >= end).then_some(end)
+}
+
+/// Whether an application asks for an IPv4 address, usually to connect to it at once.
+pub fn is_address_query(query: &[u8]) -> bool {
+    question_end(query).and_then(|end| be16(query, end - 4)) == Some(TYPE_A)
 }
 
 /// Empties a response down to header and question.

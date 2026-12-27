@@ -4,8 +4,10 @@ use std::{fs, path::Path, time::Duration};
 
 use tokio::{net::TcpStream, time::timeout};
 use tunnel_proto::{
-    ClientConfig, Conn, Endpoint, Hello, Mode, Network, WindowBudget, WindowConfig, conn::INITIAL_WINDOW,
-    handshake::generate_keypair, http::unix_now,
+    ClientConfig, Conn, Endpoint, Hello, Mode, Network, WindowBudget, WindowConfig,
+    conn::INITIAL_WINDOW,
+    handshake::{Credentials, generate_keypair},
+    http::unix_now,
 };
 
 use crate::{Result, config::KeyPair};
@@ -56,7 +58,7 @@ async fn reach(endpoint: &Endpoint) -> Result<()> {
     let window =
         WindowConfig { initial: INITIAL_WINDOW, max: INITIAL_WINDOW, budget: WindowBudget::new(INITIAL_WINDOW) };
     let key = generate_keypair()?.private;
-    timeout(Duration::from_secs(10), Conn::open(stream, endpoint, &key, &hello, window)).await??;
+    timeout(Duration::from_secs(10), Conn::open(stream, endpoint, Credentials::Device(&key), &hello, window)).await??;
     Ok(())
 }
 

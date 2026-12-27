@@ -18,7 +18,7 @@ use tokio::{
 use tunnel_proto::{
     Conn, Endpoint, Hello, Mode, Network, Welcome, WindowBudget, WindowConfig,
     config::encode_key,
-    handshake::{ServerHandshake, generate_keypair},
+    handshake::{Credentials, Message1, ServerHandshake, generate_keypair},
     http,
     relay::{Command, Hooks, RelayError, relay},
 };
@@ -53,11 +53,12 @@ async fn handshake(client: TcpStream, mut server: TcpStream, max: usize) -> (Con
     let accept = async {
         let request = http::read_request(&mut server).await.unwrap();
         assert_eq!(request.path, "/t");
-        let handshake = ServerHandshake::accept(&key.private, &request.message1.unwrap()).unwrap();
+        let Ok(Message1::New(message)) = Message1::decode(&request.message1.unwrap()) else { panic!() };
+        let (handshake, ..) = ServerHandshake::accept(&key.private, &message).unwrap();
         let welcome = Welcome { ping_seconds: 40, config_version: 1 };
-        Conn::accept(server, handshake, welcome, request.rest, window(max)).await.unwrap()
+        Conn::accept(server, handshake.respond(welcome).unwrap(), request.rest, window(max)).await.unwrap()
     };
-    let open = Conn::open(client, &endpoint, &device.private, &hello, window(max));
+    let open = Conn::open(client, &endpoint, Credentials::Device(&device.private), &hello, window(max));
     let (client, server) = tokio::join!(open, accept);
     (client.unwrap().0, server)
 }

@@ -18,7 +18,11 @@ use tokio::{
     sync::Semaphore,
     time::timeout,
 };
-use tunnel_proto::{Conn, Mode, Welcome, WindowBudget, WindowConfig, handshake::ServerHandshake, http};
+use tunnel_proto::{
+    Conn, Mode, Welcome, WindowBudget, WindowConfig,
+    handshake::{Message1, ServerHandshake},
+    http,
+};
 
 use crate::{
     Result,
@@ -27,6 +31,7 @@ use crate::{
     config::{KeyPair, ServerConfig},
     device::Device,
     registry::{Registry, ReplayGuard},
+    resumption::SessionStore,
     sessions,
 };
 
@@ -38,6 +43,7 @@ const TOTAL_WINDOWS: usize = 4 << 30;
 /// Gives up on devices that vanished while data was in flight.
 const UNACKED_TIMEOUT: Duration = Duration::from_secs(120);
 const REPORT_INTERVAL: Duration = Duration::from_secs(300);
+const EXPIRY_INTERVAL: Duration = Duration::from_secs(60);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const RELOAD: &[u8] = b"reload\n";
 
@@ -48,6 +54,7 @@ pub struct Server {
     keys: Vec<KeyPair>,
     access: AccessPolicy,
     replays: ReplayGuard,
+    resumable: SessionStore,
     enrolling: Arc<Semaphore>,
     window: WindowConfig,
     active: AtomicUsize,
@@ -78,6 +85,7 @@ impl Server {
             keys: config.keys()?,
             access: AccessPolicy::new(config.ipv6, config.allowed_ranges()?)?,
             replays: ReplayGuard::new(),
+            resumable: SessionStore::default(),
             enrolling: Arc::new(Semaphore::new(MAX_ENROLLING)),
             window: WindowConfig { initial: WINDOW, max: WINDOW, budget: WindowBudget::new(TOTAL_WINDOWS) },
             active: AtomicUsize::new(0),
@@ -101,6 +109,7 @@ impl Server {
         let control = bind_control(&self.config.control_socket())?;
         tokio::spawn(self.clone().serve_control(control));
         tokio::spawn(self.clone().report());
+        tokio::spawn(self.clone().expire_sessions());
         if self.registry.config().is_none() {
             log::warn!("no configuration published yet; devices cannot sign in");
         }
@@ -166,7 +175,8 @@ impl Server {
             Peer::Enrolling(key) => {
                 let Ok(_permit) = self.enrolling.clone().try_acquire_owned() else { return };
                 let welcome = Welcome { ping_seconds: 0, config_version: self.registry.config_version() };
-                let conn = Conn::accept(stream, handshake, welcome, request.rest, self.window.clone()).await;
+                let Ok(answer) = handshake.respond(welcome) else { return };
+                let conn = Conn::accept(stream, answer, request.rest, self.window.clone()).await;
                 if let Ok(mut conn) = conn
                     && let Err(err) = sessions::enroll(&self, &mut conn, key).await
                 {
@@ -177,13 +187,23 @@ impl Server {
     }
 
     fn authenticate(&self, message1: &str) -> Option<(Peer, ServerHandshake)> {
-        let handshake = self.keys.iter().find_map(|key| ServerHandshake::accept(&key.private, message1).ok())?;
-        let peer = match self.registry.device(&handshake.device_key) {
-            Some(device) => Peer::Device(device),
-            None if handshake.hello.mode == Mode::Enroll => Peer::Enrolling(handshake.device_key),
-            None => return None,
-        };
-        self.replays.accept(handshake.replay_id, handshake.hello.timestamp).then_some((peer, handshake))
+        match Message1::decode(message1).ok()? {
+            Message1::New(message) => {
+                let accept = |key: &KeyPair| ServerHandshake::accept(&key.private, &message).ok();
+                let (handshake, id, device_key) = self.keys.iter().find_map(accept)?;
+                let peer = match self.registry.device(&device_key) {
+                    Some(device) => Peer::Device(device),
+                    None if handshake.hello.mode == Mode::Enroll => Peer::Enrolling(device_key),
+                    None => return None,
+                };
+                self.replays.accept(id, handshake.hello.timestamp).then_some((peer, handshake))
+            }
+            Message1::Resumed { session: id, stream, sealed } => {
+                let (session, device) = self.resumable.get(&id)?;
+                let handshake = ServerHandshake::resume(session, stream, &sealed).ok()?;
+                self.resumable.claim(&id, stream).then_some((Peer::Device(device), handshake))
+            }
+        }
     }
 
     async fn serve_device(
@@ -198,8 +218,12 @@ impl Server {
         let early = std::mem::take(&mut hello.early_data);
         let ping_seconds = device.ping_seconds(hello.network, self.config.ping_seconds);
         let welcome = Welcome { ping_seconds, config_version: self.registry.config_version() };
-        let conn = Conn::accept(stream, handshake, welcome, rest, self.window.clone()).await;
-        let Ok(mut conn) = conn else { return };
+        let is_new_session = handshake.is_new_session();
+        let Ok(answer) = handshake.respond(welcome) else { return };
+        if is_new_session {
+            self.resumable.insert(answer.0.session().clone(), device.clone());
+        }
+        let Ok(mut conn) = Conn::accept(stream, answer, rest, self.window.clone()).await else { return };
         let conn = &mut conn;
         let result = match mode {
             Mode::Tcp => {
@@ -234,6 +258,13 @@ impl Server {
                 );
                 last = now;
             }
+        }
+    }
+
+    async fn expire_sessions(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(EXPIRY_INTERVAL).await;
+            self.resumable.remove_expired();
         }
     }
 

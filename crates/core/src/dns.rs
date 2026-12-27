@@ -132,6 +132,9 @@ impl Service {
         self.next_id = id.wrapping_add(1);
         let original_id = dns::id(&query.message).unwrap_or_default();
         dns::set_id(&mut query.message, id);
+        if dns::is_address_query(&query.message) {
+            self.shared.dialer.expect_connection();
+        }
         self.last_used = Instant::now();
         self.shared.status.add_tx(query.message.len());
         self.pending

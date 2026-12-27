@@ -161,7 +161,7 @@ fn dial_settings(profile: &Profile, budget: &Arc<WindowBudget>, low_memory: bool
         candidates: profile.candidates(),
         window: WindowConfig { initial: initial as usize * 1024, max: max as usize * 1024, budget: budget.clone() },
         config_version: profile.config.version,
-        preconnect: usize::from(profile.config.preconnect.min(2)),
+        preconnect: usize::from(profile.config.preconnect.min(8)),
     }
 }
 

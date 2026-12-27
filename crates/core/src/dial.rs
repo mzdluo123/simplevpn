@@ -2,7 +2,7 @@
 //! and notices when the server no longer accepts this device.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::SocketAddr,
     sync::{
@@ -17,9 +17,12 @@ use tokio::{
     sync::{Notify, mpsc},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tunnel_proto::{
-    Address, Conn, Endpoint, Hello, Mode, Network, Welcome, WindowConfig, conn::OpenError, http::unix_now,
+    Address, Conn, Endpoint, Hello, Mode, Network, Welcome, WindowConfig,
+    conn::OpenError,
+    handshake::{Credentials, SESSION_LIFETIME, SESSION_STREAMS, Session},
+    http::unix_now,
 };
 use zeroize::Zeroizing;
 
@@ -38,7 +41,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const REFUSALS_UNTIL_REVOKED: u32 = 3;
 /// Middleboxes give up on a silent connection within seconds.
 const PRECONNECT_LIFETIME: Duration = Duration::from_secs(8);
-const PRECONNECT_TRAFFIC: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const UNACKED_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -104,11 +106,11 @@ pub(crate) async fn connect(endpoint: &Endpoint, hook: &SocketHook) -> Result<Tc
 pub(crate) async fn shake_hands(
     stream: TcpStream,
     endpoint: &Endpoint,
-    key: &[u8; 32],
+    credentials: Credentials<'_>,
     hello: &Hello,
     window: WindowConfig,
 ) -> Result<(Conn<TcpStream>, Welcome), OpenError> {
-    match timeout(ANSWER_TIMEOUT, Conn::open(stream, endpoint, key, hello, window)).await {
+    match timeout(ANSWER_TIMEOUT, Conn::open(stream, endpoint, credentials, hello, window)).await {
         Ok(result) => result,
         Err(_) => Err(OpenError::Unanswered(io::ErrorKind::TimedOut.into())),
     }
@@ -123,10 +125,28 @@ pub(crate) fn timestamp(offset: i64) -> u64 {
     unix_now().saturating_add_signed(offset)
 }
 
+/// A TCP connection for a request that is expected soon. It may still be connecting.
 struct Spare {
-    stream: TcpStream,
+    connecting: AbortOnDropHandle<Result<TcpStream, OpenError>>,
     endpoint: Endpoint,
-    opened: Instant,
+    started: Instant,
+}
+
+/// Keys that open further connections without another handshake.
+struct SharedSession {
+    session: Arc<Session>,
+    server: String,
+    /// Wall-clock time, because monotonic clocks stop while a phone sleeps.
+    created: u64,
+    next_stream: u32,
+}
+
+impl SharedSession {
+    fn is_usable(&self, endpoint: &Endpoint) -> bool {
+        self.server == endpoint.server_public_key
+            && self.next_stream < SESSION_STREAMS
+            && unix_now().abs_diff(self.created) < SESSION_LIFETIME.as_secs()
+    }
 }
 
 struct State {
@@ -139,7 +159,10 @@ struct State {
     window: WindowConfig,
     config_version: u32,
     preconnect: usize,
-    spares: Vec<Spare>,
+    spares: VecDeque<Spare>,
+    /// A task removes spares that nobody used.
+    sweeping: bool,
+    session: Option<SharedSession>,
 
     /// Bumped with every counted outcome, so parallel attempts that fail together count once.
     generation: u64,
@@ -162,7 +185,8 @@ struct Ticket {
     window: WindowConfig,
     timestamp: u64,
     generation: u64,
-    spare: Option<TcpStream>,
+    spare: Option<Spare>,
+    stream: Option<(Arc<Session>, u32)>,
     _probe: Option<ProbeGuard>,
 }
 
@@ -251,7 +275,9 @@ impl Dialer {
             window: settings.window,
             config_version: settings.config_version,
             preconnect: settings.preconnect,
-            spares: Vec::new(),
+            spares: VecDeque::new(),
+            sweeping: false,
+            session: None,
             generation: 0,
             failing: false,
             tried: 0,
@@ -342,7 +368,7 @@ impl Dialer {
 
     /// Waits until an attempt is allowed. While attempts fail, one caller probes and the others
     /// wait for its result. Without a network nobody sets a timer.
-    async fn admit(self: &Arc<Self>, deadline: Instant) -> Result<Ticket, DialError> {
+    async fn admit(self: &Arc<Self>, mode: Mode, deadline: Instant) -> Result<Ticket, DialError> {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -367,7 +393,7 @@ impl Dialer {
                                 state.probing = true;
                                 ProbeGuard(Arc::downgrade(self))
                             });
-                            return Ok(Self::ticket(&mut state, network, probe));
+                            return Ok(Self::ticket(&mut state, mode, network, probe));
                         }
                         Some(if state.probing { deadline } else { state.retry_at.min(deadline) })
                     }
@@ -385,10 +411,16 @@ impl Dialer {
         }
     }
 
-    fn ticket(state: &mut State, network: Network, probe: Option<ProbeGuard>) -> Ticket {
+    fn ticket(state: &mut State, mode: Mode, network: Network, probe: Option<ProbeGuard>) -> Ticket {
         let endpoint = state.candidates[state.current].clone();
-        state.spares.retain(|spare| spare.opened.elapsed() < PRECONNECT_LIFETIME && spare.endpoint == endpoint);
-        let spare = std::iter::from_fn(|| state.spares.pop()).map(|spare| spare.stream).find(is_quiet);
+        // The oldest is the most likely to be connected already.
+        let is_current = |spare: &Spare| spare.endpoint == endpoint && spare.started.elapsed() < PRECONNECT_LIFETIME;
+        let mut spares = std::iter::from_fn(|| state.spares.pop_front());
+        let spare = if mode == Mode::Tcp { spares.find(is_current) } else { None };
+        let stream = state.session.as_mut().filter(|shared| shared.is_usable(&endpoint)).map(|shared| {
+            shared.next_stream += 1;
+            (shared.session.clone(), shared.next_stream - 1)
+        });
         Ticket {
             network,
             epoch: state.epoch.clone(),
@@ -397,6 +429,7 @@ impl Dialer {
             timestamp: timestamp(state.clock_offset),
             generation: state.generation,
             spare,
+            stream,
             _probe: probe,
         }
     }
@@ -405,7 +438,7 @@ impl Dialer {
     pub async fn open(self: &Arc<Self>, request: &Request, patience: Duration) -> Result<Opened, DialError> {
         let deadline = Instant::now() + patience;
         loop {
-            let mut ticket = self.admit(deadline).await?;
+            let mut ticket = self.admit(request.mode, deadline).await?;
             let epoch = ticket.epoch.clone();
             let result = tokio::select! {
                 biased;
@@ -419,11 +452,19 @@ impl Dialer {
                     return Err(DialError::Timeout);
                 }
                 Ok(Ok((conn, welcome))) => {
-                    self.on_success(&ticket, welcome);
-                    self.prepare_spares(&ticket);
+                    self.on_success(&ticket, welcome, conn.session());
                     return Ok(Opened { conn, welcome, epoch });
                 }
                 Ok(Err(err)) => {
+                    if let Some((session, _)) = &ticket.stream {
+                        self.forget_session(session);
+                        if matches!(err, OpenError::Refused { status: 404, .. }) {
+                            // The server restarted, for example. A handshake shows whether it
+                            // still accepts this device.
+                            log::info!("the server does not know the session, starting a new one");
+                            continue;
+                        }
+                    }
                     self.on_failure(&ticket, &err);
                     let maybe_delivered = matches!(err, OpenError::Unanswered(_) | OpenError::Handshake(_));
                     if maybe_delivered && !request.repeatable && !request.early_data.is_empty() {
@@ -435,9 +476,17 @@ impl Dialer {
     }
 
     async fn attempt(&self, ticket: &mut Ticket, request: &Request) -> Result<(Conn<TcpStream>, Welcome), OpenError> {
-        let stream = match ticket.spare.take() {
+        let spare = match ticket.spare.take() {
+            Some(spare) => spare.connecting.await.ok().and_then(Result::ok).filter(is_quiet),
+            None => None,
+        };
+        let stream = match spare {
             Some(stream) => stream,
             None => connect(&ticket.endpoint, &self.hook).await?,
+        };
+        let credentials = match &ticket.stream {
+            Some((session, stream)) => Credentials::Stream(session, *stream),
+            None => Credentials::Device(&self.key),
         };
         let hello = Hello {
             mode: request.mode,
@@ -448,7 +497,7 @@ impl Dialer {
             early_data: request.early_data.clone(),
         };
         self.gate.note_activity();
-        shake_hands(stream, &ticket.endpoint, &self.key, &hello, ticket.window.clone()).await
+        shake_hands(stream, &ticket.endpoint, credentials, &hello, ticket.window.clone()).await
     }
 
     /// Tests a configuration that is not in use yet; failures have no other effect.
@@ -463,13 +512,14 @@ impl Dialer {
                 timestamp: timestamp(state.clock_offset),
                 generation: 0,
                 spare: None,
+                stream: None,
                 _probe: None,
             }
         };
         self.attempt(&mut ticket, request).await.map(|(conn, _)| conn)
     }
 
-    fn on_success(&self, ticket: &Ticket, welcome: Welcome) {
+    fn on_success(&self, ticket: &Ticket, welcome: Welcome, session: &Arc<Session>) {
         let recovered = {
             let mut state = self.state.lock().unwrap();
             if ticket.epoch.is_cancelled() {
@@ -477,6 +527,14 @@ impl Dialer {
             }
             if welcome.config_version != state.config_version {
                 let _ = self.new_version.send(welcome.config_version);
+            }
+            if ticket.stream.is_none() {
+                state.session = Some(SharedSession {
+                    session: session.clone(),
+                    server: ticket.endpoint.server_public_key.clone(),
+                    created: unix_now(),
+                    next_stream: 1,
+                });
             }
             state.remembered.insert(ticket.network, ticket.endpoint.clone());
             state.refusals = 0;
@@ -491,6 +549,13 @@ impl Dialer {
         };
         if recovered {
             self.changed.notify_waiters();
+        }
+    }
+
+    fn forget_session(&self, session: &Arc<Session>) {
+        let mut state = self.state.lock().unwrap();
+        if state.session.as_ref().is_some_and(|shared| Arc::ptr_eq(&shared.session, session)) {
+            state.session = None;
         }
     }
 
@@ -530,32 +595,44 @@ impl Dialer {
         self.status.set(TunnelState::Connecting, Some(ErrorCode::Unreachable));
     }
 
-    /// Prepares connections that skip the TCP round trip. Only while the user is active.
-    fn prepare_spares(self: &Arc<Self>, ticket: &Ticket) {
-        let missing = {
-            let state = self.state.lock().unwrap();
-            state.preconnect.saturating_sub(state.spares.len())
-        };
-        if missing == 0 || !self.gate.is_interactive() || !self.gate.recently_active(PRECONNECT_TRAFFIC) {
+    /// Starts a TCP connection for the one an application probably opens next. It is ready about
+    /// when the answer to the query is, which saves a round trip. The query has woken the radio
+    /// anyway, but with the screen off nobody notices the difference.
+    pub fn expect_connection(self: &Arc<Self>) {
+        let mut state = self.state.lock().unwrap();
+        if !self.gate.is_interactive()
+            || state.failing
+            || state.revoked
+            || state.network.is_none()
+            || state.epoch.is_cancelled()
+            || state.spares.len() >= state.preconnect
+        {
             return;
         }
-        let (dialer, endpoint, epoch) = (Arc::downgrade(self), ticket.endpoint.clone(), ticket.epoch.clone());
-        let hook = self.hook.clone();
-        tokio::spawn(async move {
-            for _ in 0..missing {
-                let Ok(stream) = connect(&endpoint, &hook).await else { return };
-                let Some(dialer) = dialer.upgrade() else { return };
-                let mut state = dialer.state.lock().unwrap();
-                if epoch.is_cancelled() || state.spares.len() >= state.preconnect {
-                    return;
-                }
-                state.spares.push(Spare { stream, endpoint: endpoint.clone(), opened: Instant::now() });
-            }
-            tokio::time::sleep(PRECONNECT_LIFETIME).await;
-            if let Some(dialer) = dialer.upgrade() {
-                dialer.state.lock().unwrap().spares.retain(|spare| spare.opened.elapsed() < PRECONNECT_LIFETIME);
-            }
-        });
+        let endpoint = state.candidates[state.current].clone();
+        let connecting = {
+            let (endpoint, hook) = (endpoint.clone(), self.hook.clone());
+            AbortOnDropHandle::new(tokio::spawn(async move { connect(&endpoint, &hook).await }))
+        };
+        state.spares.push_back(Spare { connecting, endpoint, started: Instant::now() });
+        if !std::mem::replace(&mut state.sweeping, true) {
+            tokio::spawn(Self::sweep(Arc::downgrade(self), Instant::now() + PRECONNECT_LIFETIME));
+        }
+    }
+
+    /// Closes spares that nobody used in time.
+    async fn sweep(dialer: Weak<Self>, mut at: Instant) {
+        loop {
+            sleep_until(at).await;
+            let Some(dialer) = dialer.upgrade() else { return };
+            let mut state = dialer.state.lock().unwrap();
+            state.spares.retain(|spare| spare.started.elapsed() < PRECONNECT_LIFETIME);
+            let Some(oldest) = state.spares.front() else {
+                state.sweeping = false;
+                return;
+            };
+            at = oldest.started + PRECONNECT_LIFETIME;
+        }
     }
 }
 
@@ -573,7 +650,46 @@ fn backoff(waits: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use tunnel_proto::handshake::{ClientHandshake, Message1, ServerHandshake, generate_keypair};
+
     use super::*;
+
+    #[test]
+    fn sessions_are_used_only_while_fresh_and_for_the_same_server() {
+        let endpoint = |key: &str| Endpoint {
+            address: "192.0.2.1".into(),
+            port: 80,
+            host: "example.com".into(),
+            path: "/".into(),
+            server_public_key: key.into(),
+        };
+        let (server, device) = (generate_keypair().unwrap(), generate_keypair().unwrap());
+        let hello = Hello {
+            mode: Mode::Dns,
+            network: Network::Wifi,
+            keep: false,
+            timestamp: 0,
+            target: None,
+            early_data: Vec::new(),
+        };
+        let (_, header) = ClientHandshake::start(Credentials::Device(&device.private), &server.public, &hello).unwrap();
+        let Ok(Message1::New(message)) = Message1::decode(&header) else { panic!() };
+        let (handshake, ..) = ServerHandshake::accept(&server.private, &message).unwrap();
+        let welcome = Welcome { ping_seconds: 0, config_version: 0 };
+        let session = handshake.respond(welcome).unwrap().0.session().clone();
+        let shared = |age: i64, next_stream: u32| SharedSession {
+            session: session.clone(),
+            server: "a".into(),
+            created: unix_now().saturating_add_signed(-age),
+            next_stream,
+        };
+        assert!(shared(0, 1).is_usable(&endpoint("a")));
+        assert!(shared(110, SESSION_STREAMS - 1).is_usable(&endpoint("a")));
+        assert!(!shared(0, 1).is_usable(&endpoint("b")));
+        assert!(!shared(0, SESSION_STREAMS).is_usable(&endpoint("a")));
+        assert!(!shared(121, 1).is_usable(&endpoint("a")));
+        assert!(!shared(-7200, 1).is_usable(&endpoint("a")), "the clock was set back");
+    }
 
     #[test]
     fn backoff_grows_to_the_limit() {

@@ -20,7 +20,6 @@ use std::{
     time::Duration,
 };
 
-use snow::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     time::Instant,
@@ -28,7 +27,7 @@ use tokio::{
 
 use crate::{
     Endpoint, Hello, Welcome,
-    handshake::{ClientHandshake, HandshakeError, KEY_LEN, MESSAGE2_LEN, ServerHandshake},
+    handshake::{ClientHandshake, Credentials, HandshakeError, Session, StreamCipher},
     http,
 };
 
@@ -142,7 +141,7 @@ pub enum OpenError {
 
 pub struct Conn<S> {
     io: S,
-    noise: TransportState,
+    cipher: StreamCipher,
     /// Ciphertext of an incomplete frame.
     partial: Vec<u8>,
     /// `partial` still holds bytes that arrived with the handshake and were not parsed.
@@ -183,11 +182,11 @@ fn protocol_error(what: &'static str) -> io::Error {
 }
 
 impl<S> Conn<S> {
-    fn new(io: S, noise: TransportState, rest: Vec<u8>, config: WindowConfig, rtt: Option<Duration>) -> Self {
+    fn new(io: S, cipher: StreamCipher, rest: Vec<u8>, config: WindowConfig, rtt: Option<Duration>) -> Self {
         config.budget.reserve_initial();
         Self {
             io,
-            noise,
+            cipher,
             unparsed: !rest.is_empty(),
             partial: rest,
             out: Vec::new(),
@@ -209,6 +208,11 @@ impl<S> Conn<S> {
 
     pub fn get_ref(&self) -> &S {
         &self.io
+    }
+
+    /// The keys of this connection, with which others can be opened.
+    pub fn session(&self) -> &Arc<Session> {
+        self.cipher.session()
     }
 
     pub fn fin_sent(&self) -> bool {
@@ -243,7 +247,7 @@ impl<S> Conn<S> {
         let start = self.out.len() + LEN_PREFIX;
         self.out.extend_from_slice(&(len as u16).to_be_bytes());
         self.out.resize(start + len, 0);
-        self.noise.write_message(plain, &mut self.out[start..]).map_err(io::Error::other)?;
+        self.cipher.seal(plain, &mut self.out[start..]).map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -392,8 +396,7 @@ impl<S> Conn<S> {
             }
             let start = at + LEN_PREFIX;
             let Some(message) = cipher.get(start..start + len) else { break };
-            let size =
-                self.noise.read_message(message, plain).map_err(|_| protocol_error("frame authentication failed"))?;
+            let size = self.cipher.open(message, plain).map_err(|_| protocol_error("frame authentication failed"))?;
             self.on_frame(&plain[..size], sink)?;
             at = start + len;
         }
@@ -406,12 +409,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     pub async fn open(
         mut io: S,
         endpoint: &Endpoint,
-        private: &[u8; KEY_LEN],
+        credentials: Credentials<'_>,
         hello: &Hello,
         window: WindowConfig,
     ) -> Result<(Self, Welcome), OpenError> {
         let server_public = endpoint.public_key().ok_or(HandshakeError::Malformed)?;
-        let (handshake, message1) = ClientHandshake::start(private, &server_public, hello)?;
+        let (handshake, message1) = ClientHandshake::start(credentials, &server_public, hello)?;
         let started = Instant::now();
         io.write_all(http::request(endpoint, &message1).as_bytes()).await.map_err(OpenError::Unanswered)?;
         let mut response = http::read_response(&mut io).await.map_err(OpenError::Unanswered)?;
@@ -420,30 +423,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             return Err(OpenError::Refused { status: response.status, date: response.date });
         }
         let mut message2 = response.rest;
-        while message2.len() < MESSAGE2_LEN {
+        while message2.len() < handshake.answer_len() {
             if io.read_buf(&mut message2).await.map_err(OpenError::Unanswered)? == 0 {
                 return Err(OpenError::Unanswered(io::ErrorKind::UnexpectedEof.into()));
             }
         }
-        response.rest = message2.split_off(MESSAGE2_LEN);
-        let (noise, welcome) = handshake.finish(&message2)?;
-        Ok((Self::new(io, noise, response.rest, window, Some(rtt)), welcome))
+        response.rest = message2.split_off(handshake.answer_len());
+        let (cipher, welcome) = handshake.finish(&message2)?;
+        Ok((Self::new(io, cipher, response.rest, window, Some(rtt)), welcome))
     }
 
-    /// Server side: answers an accepted message 1. `rest` is what followed the request.
+    /// Server side: sends the answer to an accepted message 1. `rest` is what followed the request.
     pub async fn accept(
         mut io: S,
-        handshake: ServerHandshake,
-        welcome: Welcome,
+        (cipher, message2): (StreamCipher, Vec<u8>),
         rest: Vec<u8>,
         window: WindowConfig,
     ) -> io::Result<Self> {
-        let (noise, message2) = handshake.respond(welcome).map_err(io::Error::other)?;
-        let mut answer = Vec::with_capacity(http::SWITCHING_PROTOCOLS.len() + MESSAGE2_LEN);
+        let mut answer = Vec::with_capacity(http::SWITCHING_PROTOCOLS.len() + message2.len());
         answer.extend_from_slice(http::SWITCHING_PROTOCOLS.as_bytes());
         answer.extend_from_slice(&message2);
         io.write_all(&answer).await?;
-        Ok(Self::new(io, noise, rest, window, None))
+        Ok(Self::new(io, cipher, rest, window, None))
     }
 
     /// Reads once from the socket and handles every complete frame; `sink` receives the data.

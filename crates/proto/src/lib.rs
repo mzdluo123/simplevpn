@@ -2,7 +2,8 @@
 //!
 //! One application connection maps to one outer TCP connection. The client sends an HTTP/1.1
 //! Upgrade request whose `X-Tunnel` header carries Noise message 1; the server answers `101`
-//! followed by Noise message 2. Everything after that is encrypted frames.
+//! followed by Noise message 2. Everything after that is encrypted frames. For two minutes, further
+//! connections use the keys of that handshake instead of performing their own.
 
 pub mod addr;
 pub mod config;
