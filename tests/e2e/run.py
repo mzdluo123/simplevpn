@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -892,6 +893,25 @@ def test_wrong_clock_is_corrected(w):
     echo_works()
     w.stop_client()
     w.start_client()
+
+
+def test_administration_survives_running_out_of_descriptors(w):
+    limits = resource.prlimit(w.server.pid, resource.RLIMIT_NOFILE)
+    log = w.tmp / "server.log"
+    with socket.socket(socket.AF_UNIX) as control:
+        control.settimeout(5)
+        # No new descriptor fits below 3, so accepting fails.
+        resource.prlimit(w.server.pid, resource.RLIMIT_NOFILE, (3, limits[1]))
+        try:
+            control.connect(str(w.tmp / "db" / "control.sock"))
+            control.sendall(b"reload\n")
+            control.shutdown(socket.SHUT_WR)
+            time.sleep(0.5)
+        finally:
+            resource.prlimit(w.server.pid, resource.RLIMIT_NOFILE, limits)
+        assert control.recv(100) == b"ok\n"
+    errors = log.read_text().count("control socket: ")
+    assert 1 <= errors < 10, f"{errors} errors: accepting must fail and be retried without spinning"
 
 
 def test_revoked_device_is_disconnected(w):

@@ -38,6 +38,7 @@ const TOTAL_WINDOWS: usize = 4 << 30;
 /// Gives up on devices that vanished while data was in flight.
 const UNACKED_TIMEOUT: Duration = Duration::from_secs(120);
 const REPORT_INTERVAL: Duration = Duration::from_secs(300);
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const RELOAD: &[u8] = b"reload\n";
 
 pub struct Server {
@@ -117,7 +118,7 @@ impl Server {
                 Err(err) => {
                     // Typically out of descriptors; existing connections have to end first.
                     log::error!("accept: {err}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(ACCEPT_RETRY).await;
                 }
             }
         }
@@ -238,7 +239,16 @@ impl Server {
 
     /// Lets the command line tool apply its changes at once.
     async fn serve_control(self: Arc<Self>, listener: UnixListener) {
-        while let Ok((mut stream, _)) = listener.accept().await {
+        loop {
+            let mut stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(err) => {
+                    // Ending here would leave revoked devices connected until a restart.
+                    log::error!("control socket: {err}");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
+            };
             let mut command = Vec::new();
             let mut request = (&mut stream).take(64);
             let read = request.read_to_end(&mut command);
