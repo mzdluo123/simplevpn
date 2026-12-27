@@ -307,6 +307,9 @@ pub(crate) fn start(mtu: u16, buffer: usize, policy: Arc<Policy>, sink: PacketSi
     tcp_config.timeout = TCP_TIMEOUT;
     tcp_config.read_buffer_size = buffer;
     tcp_config.max_unacked_bytes = buffer as u32;
+    // TIME_WAIT guards against old segments in the network, and there is none here. It would cost
+    // a timer per connection.
+    tcp_config.two_msl = Duration::ZERO;
     // Without this option senders fall back to 536-byte segments.
     tcp_config.options = Some(vec![TcpOptions::MaximumSegmentSize(mtu - 60)]);
     let mut config = IpStackConfig::default();

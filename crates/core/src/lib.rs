@@ -15,6 +15,8 @@ mod power;
 pub mod probe;
 pub mod profile;
 mod stack;
+#[cfg(all(test, target_os = "linux"))]
+mod stack_lab;
 pub mod status;
 mod tcp;
 mod udp;

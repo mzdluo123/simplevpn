@@ -4,12 +4,12 @@ use crate::{
     error::IpStackError,
     packet::{IpHeader, NetworkPacket, NetworkTuple, TcpFlags, TransportHeader, tcp_header_flags, tcp_header_fmt},
     stream::tcb::{
-        MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_UNACK, PacketType, READ_BUFFER_SIZE, READ_CHUNK, RTO, Tcb,
+        InflightPacket, MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_UNACK, PacketType, READ_BUFFER_SIZE, RTO, Tcb,
         TcpState,
     },
 };
 use atomic_waker::AtomicWaker;
-use etherparse::{IpNumber, Ipv4Header, Ipv6FlowLabel, TcpHeader, TcpOptionElement};
+use etherparse::{IpNumber, Ipv4Header, Ipv6FlowLabel, Ipv6Header, TcpHeader, TcpOptionElement};
 use std::{
     future::Future,
     io::ErrorKind::{BrokenPipe, ConnectionRefused, InvalidInput, UnexpectedEof},
@@ -162,14 +162,10 @@ pub struct IpStackTcpStream {
     write_notify: Arc<AtomicWaker>,
     destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
     timeout: Pin<Box<tokio::time::Sleep>>,
-    data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    data_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     read_notify: Arc<AtomicWaker>,
-    drain_notify: Arc<tokio::sync::Notify>,
     arm_notify: Arc<tokio::sync::Notify>,
     task_handle: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     exit_notifier: Option<tokio::sync::mpsc::Sender<()>>,
-    temp_read_buffer: Vec<u8>,
     config: Arc<TcpConfig>,
 }
 
@@ -234,8 +230,6 @@ impl IpStackTcpStream {
         }
 
         let (stream_sender, stream_receiver) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
-        let data_channel_len = config.read_buffer_size.div_ceil(READ_CHUNK).max(1);
-        let (data_tx, data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(data_channel_len);
         let deadline = tokio::time::Instant::now() + config.timeout;
 
         let mut stream = IpStackTcpStream {
@@ -249,14 +243,10 @@ impl IpStackTcpStream {
             write_notify: Arc::new(AtomicWaker::new()),
             destroy_messenger,
             timeout: Box::pin(tokio::time::sleep_until(deadline)),
-            data_tx,
-            data_rx,
             read_notify: Arc::new(AtomicWaker::new()),
-            drain_notify: Arc::new(tokio::sync::Notify::new()),
             arm_notify: Arc::new(tokio::sync::Notify::new()),
             task_handle: None,
             exit_notifier: None,
-            temp_read_buffer: Vec::new(),
             config,
         };
 
@@ -345,37 +335,29 @@ impl AsyncRead for IpStackTcpStream {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        // if there is data in the temp buffer, read it first
-        if !self.temp_read_buffer.is_empty() {
-            let len = std::cmp::min(buf.remaining(), self.temp_read_buffer.len());
-            buf.put_slice(&self.temp_read_buffer[..len]);
-            self.temp_read_buffer.drain(..len); // remove the read data from the temp buffer
-            return Poll::Ready(Ok(()));
-        }
-
         let network_tuple = self.network_tuple();
 
         // Register before checking state so a concurrent close cannot miss this reader.
         self.read_notify.register(cx.waker());
-        let state = self.tcb.lock().unwrap().get_state();
+        let (state, has_read) = {
+            let mut tcb = self.tcb.lock().unwrap();
+            // Data on hand reaches the reader before end-of-stream.
+            let has_read = tcb.read_received(buf);
+            if has_read && tcb.is_window_update_due() {
+                write_packet_to_device(&self.up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, None, None)?;
+            }
+            (tcb.get_state(), has_read)
+        };
+        if has_read {
+            self.reset_timeout();
+            return Poll::Ready(Ok(()));
+        }
         #[cfg(test)]
         tests::run_after_state_snapshot();
         if matches!(
             state,
             TcpState::CloseWait | TcpState::LastAck | TcpState::Closing | TcpState::TimeWait | TcpState::Closed
         ) {
-            // Data on hand reaches the reader before end-of-stream.
-            let data = {
-                let this = self.as_mut().get_mut();
-                let mut tcb = this.tcb.lock().unwrap();
-                this.data_rx.try_recv().ok().or_else(|| tcb.take_received(usize::MAX))
-            };
-            if let Some(data) = data {
-                let len = std::cmp::min(buf.remaining(), data.len());
-                buf.put_slice(&data[..len]);
-                self.temp_read_buffer.extend_from_slice(&data[len..]);
-                return Poll::Ready(Ok(()));
-            }
             if state == TcpState::Closed {
                 self.shutdown.complete();
                 self.write_notify.wake();
@@ -403,25 +385,7 @@ impl AsyncRead for IpStackTcpStream {
             return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::TimedOut)));
         }
         self.reset_timeout();
-
-        // read data from channel
-        match self.data_rx.poll_recv(cx) {
-            Poll::Ready(Some(data)) => {
-                let capacity = buf.remaining();
-                if capacity >= data.len() {
-                    buf.put_slice(&data);
-                } else {
-                    // if `buf` is not enough, put the remaining data into the temp buffer
-                    buf.put_slice(&data[..capacity]);
-                    self.temp_read_buffer.extend_from_slice(&data[capacity..]);
-                }
-                // A channel slot just freed, so wake the loop to flush more and reopen the window.
-                self.drain_notify.notify_one();
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(None) => Poll::Ready(Ok(())),
-            Poll::Pending => Poll::Pending,
-        }
+        Poll::Pending
     }
 }
 
@@ -434,8 +398,7 @@ impl AsyncWrite for IpStackTcpStream {
         let nt = self.network_tuple();
         self.reset_timeout();
 
-        // Register before checking readiness so a concurrent ACK cannot miss this writer.
-        self.write_notify.register(cx.waker());
+        // Waiting writers register while they hold the lock: whoever makes room for them needs it.
         let mut tcb = self.tcb.lock().unwrap();
         let state = tcb.get_state();
         let send_window = tcb.get_send_window();
@@ -462,6 +425,7 @@ impl AsyncWrite for IpStackTcpStream {
         // Hold writes until the 3-way handshake completes (Established), so data cannot leave
         // ahead of the SYN-ACK or before the peer's final ACK arrives.
         if matches!(state, TcpState::Listen | TcpState::SynReceived) {
+            self.write_notify.register(cx.waker());
             return Poll::Pending;
         }
 
@@ -472,11 +436,15 @@ impl AsyncWrite for IpStackTcpStream {
             log::trace!(
                 "{nt} {state:?}: [poll_write] current send window: {send_window}, send buffer full: {is_full}, waiting for the other side to send ACK..."
             );
+            self.write_notify.register(cx.waker());
             return Poll::Pending;
         }
 
         // A segment past the right edge of the peer window is trimmed by the peer (RFC 9293 §3.10.7.4).
-        let buf = &buf[..buf.len().min(tcb.get_usable_send_window() as usize)];
+        // Cut before copying: `buf` may hold many segments.
+        let ip_header_len = if nt.src.is_ipv4() { Ipv4Header::MIN_LEN } else { Ipv6Header::LEN };
+        let max_len = tcb.calculate_payload_max_len(ip_header_len, TcpHeader::MIN_LEN);
+        let buf = &buf[..buf.len().min(max_len).min(tcb.get_usable_send_window() as usize)];
         let sender = &self.up_packet_sender;
         let payload_len =
             write_packet_to_device(sender, nt, &tcb, None, TcpFlags::ACK | TcpFlags::PSH, None, Some(buf.to_vec()))?;
@@ -587,7 +555,7 @@ impl Drop for IpStackTcpStream {
                     self.shutdown.drop_requested.store(true, Ordering::Release);
                     // Unread acknowledged bytes are unreachable once the stream drops; free them
                     // now so the farewell packet and closing handshake see an open receive window.
-                    tcb.take_received(usize::MAX);
+                    tcb.discard_received();
                     match send_fin("[drop]", nt, &self.up_packet_sender, &mut tcb) {
                         Ok(Some(_)) => DropAction::FinSent,
                         Ok(_)
@@ -670,8 +638,6 @@ impl IpStackTcpStream {
         let shutdown = self.shutdown.clone();
         let write_notify = self.write_notify.clone();
         let read_notify = self.read_notify.clone();
-        let data_tx = self.data_tx.clone();
-        let drain_notify = self.drain_notify.clone();
         let arm_notify = self.arm_notify.clone();
         let destroy_messenger = self.destroy_messenger.take();
 
@@ -692,8 +658,6 @@ impl IpStackTcpStream {
                 network_tuple,
                 write_notify,
                 read_notify,
-                data_tx,
-                drain_notify,
                 arm_notify,
                 exit_monitor,
                 shutdown.clone(),
@@ -726,8 +690,6 @@ async fn tcp_main_logic_loop(
     network_tuple: NetworkTuple,
     write_notify: Arc<AtomicWaker>,
     read_notify: Arc<AtomicWaker>,
-    data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    drain_notify: Arc<tokio::sync::Notify>,
     arm_notify: Arc<tokio::sync::Notify>,
     mut exit_monitor: tokio::sync::mpsc::Receiver<()>,
     shutdown: Arc<ShutdownSignal>,
@@ -794,89 +756,96 @@ async fn tcp_main_logic_loop(
         exit_notifier.send(()).await.unwrap_or(());
     }
 
+    // Data was received and not acknowledged yet, because the next segment may already wait.
+    let mut ack_deferred = false;
     loop {
         let exit_notifier = exit_notifier.clone();
 
-        let network_packet = tokio::select! {
-            _ = exit_monitor.recv() => {
-                log::debug!("{network_tuple} task exited due to exit signal");
-                read_notify.wake();
-                write_notify.wake();
-                break;
+        let queued = if ack_deferred { stream_receiver.try_recv().ok() } else { None };
+        if ack_deferred && queued.is_none() {
+            ack_deferred = false;
+            let tcb = tcb.lock().unwrap();
+            // Data sent in the meantime carried the acknowledgment.
+            if tcb.is_ack_due() && tcb.get_state() != TcpState::Closed {
+                write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, None, None)?;
             }
-            _ = drain_notify.notified() => {
-                // The upstream reader freed channel space, so flush whatever is buffered and
-                // let the follow-up ACK carry the reopened window.
-                let mut tcb = tcb.lock().unwrap();
-                extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify)?;
-                continue;
-            }
-            _ = wait_retransmission_deadline(&tcb, &arm_notify) => {
-                // Either a deadline passed or the queue just reopened, so ask once who is overdue.
-                let mut tcb = tcb.lock().unwrap();
-                let state = tcb.get_state();
-                if state == TcpState::Closed {
-                    log::debug!("{network_tuple} {state:?}: session finished, exiting task...");
-                    break;
-                }
-                let (packet, packets_exhausted) = tcb.collect_timed_out_inflight_packet();
-                let (syn_seq, syn_exhausted) = tcb.collect_timed_out_inflight_syn();
-                let (fin_seq, fin_exhausted) = tcb.collect_timed_out_inflight_fin();
-                let (probe_seq, probe_exhausted) = tcb.collect_timed_out_persist_probe();
-                if packets_exhausted || syn_exhausted || fin_exhausted || probe_exhausted {
-                    // RFC 9293 §3.8.3: R2 transmissions of the same segment close the connection.
-                    log::warn!("{network_tuple} segment reached R2 transmissions, closing session");
-                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK | TcpFlags::RST, None, None)?;
-                    tcb.change_state(TcpState::Closed);
-                    tcb.clear_inflight_syn();
-                    tcb.clear_inflight_fin();
-                    drop(tcb);
-                    shutdown.complete();
-                    write_notify.wake();
+        }
+        let network_packet = match queued {
+            Some(packet) => Some(packet),
+            None => tokio::select! {
+                _ = exit_monitor.recv() => {
+                    log::debug!("{network_tuple} task exited due to exit signal");
                     read_notify.wake();
+                    write_notify.wake();
                     break;
                 }
-                if let Some(seq) = syn_seq {
-                    log::debug!("{network_tuple} {state:?}: SYN|ACK retransmission timeout: {seq:?}");
-                    write_packet_to_device(
-                        &up_packet_sender,
-                        network_tuple,
-                        &tcb,
-                        config.options.as_ref(),
-                        TcpFlags::ACK | TcpFlags::SYN,
-                        Some(seq),
-                        None,
-                    )?;
-                }
-                if let Some(packet) = packet {
-                    let (seq, count) = (packet.seq, packet.retransmit_count);
-                    if tcb.get_send_window() == 0 {
-                        log::debug!("{network_tuple} {state:?}: zero-window probe for inflight packet: {seq:?}");
-                        write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, Some(seq - 1), None)?;
-                    } else {
-                        log::debug!("{network_tuple} inflight packet retransmission timeout: {seq:?}, retransmit_count: {count}",);
+                _ = wait_retransmission_deadline(&tcb, &arm_notify) => {
+                    // Either a deadline passed or the queue just reopened, so ask once who is overdue.
+                    let mut tcb = tcb.lock().unwrap();
+                    let state = tcb.get_state();
+                    if state == TcpState::Closed {
+                        log::debug!("{network_tuple} {state:?}: session finished, exiting task...");
+                        break;
+                    }
+                    let (packet, packets_exhausted) = tcb.collect_timed_out_inflight_packet();
+                    let (syn_seq, syn_exhausted) = tcb.collect_timed_out_inflight_syn();
+                    let (fin_seq, fin_exhausted) = tcb.collect_timed_out_inflight_fin();
+                    let (probe_seq, probe_exhausted) = tcb.collect_timed_out_persist_probe();
+                    if packets_exhausted || syn_exhausted || fin_exhausted || probe_exhausted {
+                        // RFC 9293 §3.8.3: R2 transmissions of the same segment close the connection.
+                        log::warn!("{network_tuple} segment reached R2 transmissions, closing session");
+                        write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK | TcpFlags::RST, None, None)?;
+                        tcb.change_state(TcpState::Closed);
+                        tcb.clear_inflight_syn();
+                        tcb.clear_inflight_fin();
+                        drop(tcb);
+                        shutdown.complete();
+                        write_notify.wake();
+                        read_notify.wake();
+                        break;
+                    }
+                    if let Some(seq) = syn_seq {
+                        log::debug!("{network_tuple} {state:?}: SYN|ACK retransmission timeout: {seq:?}");
                         write_packet_to_device(
                             &up_packet_sender,
                             network_tuple,
                             &tcb,
-                            None,
-                            TcpFlags::ACK | TcpFlags::PSH,
+                            config.options.as_ref(),
+                            TcpFlags::ACK | TcpFlags::SYN,
                             Some(seq),
-                            Some(packet.payload),
+                            None,
                         )?;
                     }
+                    if let Some(packet) = packet {
+                        let (seq, count) = (packet.seq, packet.retransmit_count);
+                        if tcb.get_send_window() == 0 {
+                            log::debug!("{network_tuple} {state:?}: zero-window probe for inflight packet: {seq:?}");
+                            write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, Some(seq - 1), None)?;
+                        } else {
+                            log::debug!("{network_tuple} inflight packet retransmission timeout: {seq:?}, retransmit_count: {count}",);
+                            write_packet_to_device(
+                                &up_packet_sender,
+                                network_tuple,
+                                &tcb,
+                                None,
+                                TcpFlags::ACK | TcpFlags::PSH,
+                                Some(seq),
+                                Some(packet.payload),
+                            )?;
+                        }
+                    }
+                    if let Some(seq) = fin_seq {
+                        log::debug!("{network_tuple} {state:?}: FIN retransmission timeout: {seq:?}");
+                        write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK | TcpFlags::FIN, Some(seq), None)?;
+                    }
+                    if let Some(seq) = probe_seq {
+                        log::debug!("{network_tuple} {state:?}: persist zero-window probe: {seq:?}");
+                        write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, Some(seq), None)?;
+                    }
+                    continue;
                 }
-                if let Some(seq) = fin_seq {
-                    log::debug!("{network_tuple} {state:?}: FIN retransmission timeout: {seq:?}");
-                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK | TcpFlags::FIN, Some(seq), None)?;
-                }
-                if let Some(seq) = probe_seq {
-                    log::debug!("{network_tuple} {state:?}: persist zero-window probe: {seq:?}");
-                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, Some(seq), None)?;
-                }
-                continue;
-            }
-            network_packet = stream_receiver.recv() => network_packet,
+                network_packet = stream_receiver.recv() => network_packet,
+            },
         };
 
         let Some(mut network_packet) = network_packet else {
@@ -1042,6 +1011,10 @@ async fn tcp_main_logic_loop(
             tcb.update_duplicate_ack_count(tcp_header, &payload);
             if incoming_ack > tcb.get_last_received_ack() {
                 tcb.update_inflight_packet_queue(incoming_ack);
+                if let Some(packet) = tcb.segment_after_partial_ack(incoming_ack) {
+                    log::debug!("{network_tuple} partial ACK {incoming_ack}, repeating the next segment");
+                    repeat_segment(&up_packet_sender, network_tuple, &tcb, packet)?;
+                }
             }
         }
 
@@ -1060,42 +1033,20 @@ async fn tcp_main_logic_loop(
 
         match state {
             TcpState::Established => {
-                let fin_taken = if flags.contains(TcpFlags::FIN) {
+                let has_fin = flags.contains(TcpFlags::FIN);
+                let fin_taken = if has_fin || (pkt_type == PacketType::NewPacket && !payload.is_empty()) {
+                    // RFC 9293 §3.10.7.4: process accepted segment data regardless of PSH/URG/ECE/CWR flags.
                     receive_segment(
                         &up_packet_sender,
                         &mut tcb,
                         network_tuple,
                         incoming_seq,
                         payload,
-                        true,
-                        &data_tx,
+                        has_fin,
                         &read_notify,
                     )?
-                } else if pkt_type == PacketType::NewPacket {
-                    // RFC 9293 §3.10.7.4: process accepted segment data regardless of PSH/URG/ECE/CWR flags.
-                    if !payload.is_empty() {
-                        receive_segment(
-                            &up_packet_sender,
-                            &mut tcb,
-                            network_tuple,
-                            incoming_seq,
-                            payload,
-                            false,
-                            &data_tx,
-                            &read_notify,
-                        )?
-                    } else {
-                        false
-                    }
                 } else {
-                    handle_ack_packet(
-                        &up_packet_sender,
-                        &mut tcb,
-                        network_tuple,
-                        pkt_type,
-                        incoming_ack,
-                        &write_notify,
-                    )?;
+                    handle_ack_packet(&up_packet_sender, &mut tcb, network_tuple, pkt_type, incoming_ack)?;
                     false
                 };
                 if fin_taken {
@@ -1103,23 +1054,12 @@ async fn tcp_main_logic_loop(
                     tcb.change_state(TcpState::CloseWait);
                     log::debug!("{network_tuple} CloseWait: peer closed write side, waiting for upstream shutdown");
                 }
-                if flags.contains(TcpFlags::FIN) || pkt_type == PacketType::NewPacket {
-                    write_notify.wake();
-                }
             }
             TcpState::CloseWait => {
                 if flags.contains(TcpFlags::FIN) {
                     write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, None, None)?;
-                    write_notify.wake();
                 } else if flags == TcpFlags::ACK || (flags == (TcpFlags::ACK | TcpFlags::PSH) && payload.is_empty()) {
-                    handle_ack_packet(
-                        &up_packet_sender,
-                        &mut tcb,
-                        network_tuple,
-                        pkt_type,
-                        incoming_ack,
-                        &write_notify,
-                    )?;
+                    handle_ack_packet(&up_packet_sender, &mut tcb, network_tuple, pkt_type, incoming_ack)?;
                 }
             }
             TcpState::LastAck => {
@@ -1137,14 +1077,7 @@ async fn tcp_main_logic_loop(
                 if tcb.inflight_fin_seq().is_none()
                     && (flags == TcpFlags::ACK || (flags == (TcpFlags::ACK | TcpFlags::PSH) && payload.is_empty()))
                 {
-                    handle_ack_packet(
-                        &up_packet_sender,
-                        &mut tcb,
-                        network_tuple,
-                        pkt_type,
-                        incoming_ack,
-                        &write_notify,
-                    )?;
+                    handle_ack_packet(&up_packet_sender, &mut tcb, network_tuple, pkt_type, incoming_ack)?;
                 }
             }
             TcpState::Closing => {
@@ -1165,14 +1098,7 @@ async fn tcp_main_logic_loop(
                     let new_state = tcb.get_state();
                     log::trace!("{network_tuple} {state:?}: Received final ACK, transitioned to {new_state:?}");
                 } else if tcb.inflight_fin_seq().is_none() && pkt_type == PacketType::RetransmissionRequest {
-                    handle_ack_packet(
-                        &up_packet_sender,
-                        &mut tcb,
-                        network_tuple,
-                        pkt_type,
-                        incoming_ack,
-                        &write_notify,
-                    )?;
+                    handle_ack_packet(&up_packet_sender, &mut tcb, network_tuple, pkt_type, incoming_ack)?;
                 }
             }
             TcpState::FinWait1 | TcpState::FinWait2 if flags.contains(TcpFlags::ACK) => {
@@ -1182,46 +1108,22 @@ async fn tcp_main_logic_loop(
                     tcb.clear_inflight_fin();
                     tcb.change_state(TcpState::FinWait2);
                 }
-                let fin_taken = if flags.contains(TcpFlags::FIN) {
-                    let taken = receive_segment(
+                let has_fin = flags.contains(TcpFlags::FIN);
+                let fin_taken = if has_fin || (len > 0 && pkt_type != PacketType::KeepAlive) {
+                    receive_segment(
                         &up_packet_sender,
                         &mut tcb,
                         network_tuple,
                         incoming_seq,
                         payload,
-                        true,
-                        &data_tx,
+                        has_fin,
                         &read_notify,
-                    )?;
-                    if len > 0 {
-                        write_notify.wake();
-                    }
-                    taken
+                    )?
                 } else if pkt_type == PacketType::KeepAlive {
                     write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, None, None)?;
                     false
-                } else if len > 0 {
-                    let taken = receive_segment(
-                        &up_packet_sender,
-                        &mut tcb,
-                        network_tuple,
-                        incoming_seq,
-                        payload,
-                        false,
-                        &data_tx,
-                        &read_notify,
-                    )?;
-                    write_notify.wake();
-                    taken
                 } else if pkt_type == PacketType::RetransmissionRequest && tcb.inflight_fin_seq().is_none() {
-                    handle_ack_packet(
-                        &up_packet_sender,
-                        &mut tcb,
-                        network_tuple,
-                        pkt_type,
-                        incoming_ack,
-                        &write_notify,
-                    )?;
+                    handle_ack_packet(&up_packet_sender, &mut tcb, network_tuple, pkt_type, incoming_ack)?;
                     false
                 } else {
                     if state == TcpState::FinWait2 && incoming_seq < tcb.get_ack() {
@@ -1271,10 +1173,13 @@ async fn tcp_main_logic_loop(
             tcb.update_send_window_if_newer(tcp_header);
             tcb.reset_unanswered_probes();
         }
-        // RFC 9293 §3.8.6.1: a peer with a zero receive window may have dropped our FIN or data;
-        // resend it and wake parked writers when the window reopens.
-        if prev_send_window == 0 && tcb.get_send_window() > 0 {
+        if tcb.is_writer_ready() {
             write_notify.wake();
+        }
+        ack_deferred = tcb.is_ack_due();
+        // RFC 9293 §3.8.6.1: a peer with a zero receive window may have dropped our FIN or data;
+        // resend it when the window reopens.
+        if prev_send_window == 0 && tcb.get_send_window() > 0 {
             if matches!(tcb.get_state(), TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck)
                 && incoming_ack != tcb.get_seq()
                 && let Some(fin_seq) = tcb.inflight_fin_seq()
@@ -1330,38 +1235,39 @@ fn handle_ack_packet(
     network_tuple: NetworkTuple,
     pkt_type: PacketType,
     incoming_ack: SeqNum,
-    write_notify: &AtomicWaker,
 ) -> std::io::Result<()> {
     match pkt_type {
-        PacketType::WindowUpdate | PacketType::Ack => {
-            write_notify.wake();
-        }
         PacketType::KeepAlive => {
             write_packet_to_device(up_packet_sender, network_tuple, tcb, None, TcpFlags::ACK, None, None)?;
         }
         PacketType::RetransmissionRequest => {
             if let Some(packet) = tcb.find_inflight_packet_mut(incoming_ack) {
                 packet.retransmit_count += 1;
-                let (s, p) = (packet.seq, packet.payload.clone());
+                let packet = packet.clone();
                 let state = tcb.get_state();
                 let l_info = LocalInfo(tcb.get_seq(), tcb.get_ack());
                 log::debug!(
-                    "{network_tuple} {state:?}: {l_info}, {pkt_type:?}, retransmission request, seq = {s}, len = {}",
-                    p.len()
+                    "{network_tuple} {state:?}: {l_info}, {pkt_type:?}, retransmission request, seq = {}, len = {}",
+                    packet.seq,
+                    packet.payload.len()
                 );
-                write_packet_to_device(
-                    up_packet_sender,
-                    network_tuple,
-                    tcb,
-                    None,
-                    TcpFlags::ACK | TcpFlags::PSH,
-                    Some(s),
-                    Some(p),
-                )?;
+                tcb.begin_recovery();
+                repeat_segment(up_packet_sender, network_tuple, tcb, packet)?;
             }
         }
-        PacketType::NewPacket | PacketType::Invalid => {}
+        PacketType::WindowUpdate | PacketType::Ack | PacketType::NewPacket | PacketType::Invalid => {}
     }
+    Ok(())
+}
+
+fn repeat_segment(
+    up_packet_sender: &PacketSender,
+    network_tuple: NetworkTuple,
+    tcb: &Tcb,
+    packet: InflightPacket,
+) -> std::io::Result<()> {
+    let flags = TcpFlags::ACK | TcpFlags::PSH;
+    write_packet_to_device(up_packet_sender, network_tuple, tcb, None, flags, Some(packet.seq), Some(packet.payload))?;
     Ok(())
 }
 
@@ -1377,11 +1283,12 @@ async fn wait_retransmission_deadline(tcb: &TcbPtr, arm_notify: &tokio::sync::No
     }
 }
 
-/// Stores a data/FIN segment that arrived from the peer and acknowledges it; returns whether a FIN was taken.
+/// Stores a data/FIN segment that arrived from the peer; returns whether a FIN was taken.
 ///
-/// The ACK goes out even when no new data reaches the reader: a segment that arrives out of order,
-/// or one already received, is answered with a duplicate ACK at once (RFC 5681 §4.2), which is
-/// what lets the peer fast-retransmit the segment in the gap instead of waiting out its timer.
+/// The usual segment, in order and without FIN, is acknowledged by the caller together with those
+/// that follow at once. Every other one is answered here: a segment that arrives out of order, or
+/// one already received, needs a duplicate ACK (RFC 5681 §4.2), which is what lets the peer
+/// fast-retransmit the segment in the gap instead of waiting out its timer.
 /// If the segment carries FIN and fits in the receive window, its FIN sequence number is persisted
 /// so filling a preceding gap takes the FIN immediately without requiring a FIN retransmission.
 #[allow(clippy::too_many_arguments)]
@@ -1392,63 +1299,27 @@ fn receive_segment(
     seq: SeqNum,
     payload: Vec<u8>,
     has_fin: bool,
-    data_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     read_notify: &AtomicWaker,
 ) -> std::io::Result<bool> {
+    if !has_fin && tcb.receive_in_order(seq, &payload) {
+        read_notify.wake();
+        if tcb.is_ack_urgent() {
+            write_packet_to_device(up_packet_sender, network_tuple, tcb, None, TcpFlags::ACK, None, None)?;
+        }
+        return Ok(false);
+    }
+    let previous_ack = tcb.get_ack();
     let fin_seq = seq + payload.len() as u32;
     if tcb.add_unordered_packet(seq, payload) && has_fin {
         tcb.record_unordered_fin(fin_seq);
     }
     tcb.acknowledge_unordered_packets();
     let fin_taken = tcb.take_unordered_fin();
-    if !extract_data_n_write_upstream(up_packet_sender, tcb, network_tuple, data_tx, read_notify)? {
-        write_packet_to_device(up_packet_sender, network_tuple, tcb, None, TcpFlags::ACK, None, None)?;
-    }
-    if fin_taken {
+    write_packet_to_device(up_packet_sender, network_tuple, tcb, None, TcpFlags::ACK, None, None)?;
+    if tcb.get_ack() != previous_ack {
         read_notify.wake();
     }
     Ok(fin_taken)
-}
-
-/// Hands acknowledged data to the reader. Returns whether an ACK was written, or none is due
-/// because the session is closed.
-fn extract_data_n_write_upstream(
-    up_packet_sender: &PacketSender,
-    tcb: &mut Tcb,
-    network_tuple: NetworkTuple,
-    data_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
-    read_notify: &AtomicWaker,
-) -> std::io::Result<bool> {
-    let (state, seq, ack) = (tcb.get_state(), tcb.get_seq(), tcb.get_ack());
-    let l_info = LocalInfo(seq, ack);
-    if state == TcpState::Closed {
-        log::debug!("{network_tuple} {state:?}: {l_info} session closed, exiting \"data extraction task\"...");
-        return Ok(true);
-    }
-
-    // Reserve the handoff slot before taking acknowledged data.
-    let permit = match data_tx.try_reserve() {
-        Ok(permit) => permit,
-        Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
-            write_packet_to_device(up_packet_sender, network_tuple, tcb, None, TcpFlags::ACK, None, None)?;
-            return Ok(true);
-        }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
-            // The stream was dropped; discard unreachable data so the closing handshake can finish.
-            tcb.take_received(usize::MAX);
-            return Ok(false);
-        }
-    };
-
-    if let Some(data) = tcb.take_received(READ_CHUNK) {
-        let hint = if state == TcpState::Established { "normally" } else { "still" };
-        log::trace!("{network_tuple} {state:?}: {l_info} {hint} receiving data, len = {}", data.len());
-        permit.send(data);
-        read_notify.wake();
-        write_packet_to_device(up_packet_sender, network_tuple, tcb, None, TcpFlags::ACK, None, None)?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 /// Send a TCP packet to the downstream device, with the specified flags, sequence number, and payload.
@@ -1510,6 +1381,9 @@ pub(crate) fn write_packet_to_device(
     )?;
     let len = packet.payload.as_ref().map(|p| p.len()).unwrap_or(0);
     up_packet_sender.send(packet).map_err(|e| Error::new(UnexpectedEof, e))?;
+    if flags.contains(TcpFlags::ACK) {
+        tcb.note_sent(window_size, !flags.contains(TcpFlags::SYN));
+    }
     Ok(len)
 }
 
@@ -1584,7 +1458,9 @@ pub(crate) fn create_raw_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::tcb::{MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_UNACK, READ_BUFFER_SIZE, RTO};
+    use crate::stream::tcb::{MAX_UNACK, READ_BUFFER_SIZE, RTO};
+
+    const READ_CHUNK: usize = 8192;
     use rstest::rstest;
     use std::task::Waker;
     use tokio::io::AsyncWriteExt;
@@ -2164,7 +2040,7 @@ mod tests {
         let peer_seq = SeqNum(syn_ack.acknowledgment_number);
         feed(&stream, &syn_ack, peer_seq, 40_000, &[1; 4]);
         feed(&stream, &syn_ack, peer_seq + 4, 40_000, &[2; 4]);
-        up_rx.recv().await.unwrap();
+        // One ACK answers both segments.
         up_rx.recv().await.unwrap();
 
         let tcb = stream.tcb.lock().unwrap();
@@ -2294,46 +2170,77 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn extract_reserves_before_consuming() {
-        let (up_tx, _up_rx) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
-        let (data_tx, mut data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-        let read_notify = Arc::new(AtomicWaker::new());
-        let nt = NetworkTuple::new("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap(), true);
+    /// Segments that wait together are acknowledged once, after the last.
+    #[tokio::test(start_paused = true)]
+    async fn queued_segments_share_one_ack() {
+        let (stream, mut up_rx, local_seq) = established().await;
+        for i in 0..5 {
+            let segment = peer_segment(1001 + i * 10, local_seq, TcpFlags::ACK, u16::MAX, &[7; 10]);
+            stream.stream_sender().send(segment).unwrap();
+        }
+        assert_eq!(acks(&mut up_rx).await, [1051]);
+    }
 
-        let mut tcb = Tcb::new(
-            SeqNum(1000),
-            u16::MAX,
-            None,
-            1500,
-            MAX_UNACK,
-            READ_BUFFER_SIZE,
-            MAX_COUNT_FOR_DUP_ACK,
-            RTO,
-            MAX_RETRANSMIT_COUNT,
-        );
-        tcb.change_state(TcpState::Established);
-        tcb.add_unordered_packet(SeqNum(1000), vec![1; 500]);
-        tcb.add_unordered_packet(SeqNum(1500), vec![2; 500]);
-        tcb.acknowledge_unordered_packets();
+    /// A reader that empties a full buffer reopens the window without waiting for the peer to
+    /// probe, and does so in large steps.
+    #[tokio::test(start_paused = true)]
+    async fn reader_reopens_a_closed_window() {
+        let config = TcpConfig { read_buffer_size: 8000, ..TcpConfig::default() };
+        let (mut stream, mut up_rx, local_seq) = established_with(None, config).await;
+        stream.stream_sender().send(peer_segment(1001, local_seq, TcpFlags::ACK, u16::MAX, &[1; 8000])).unwrap();
+        let sent = written(&mut up_rx).await;
+        assert_eq!(tcp_header_of(sent.last().unwrap()).window_size, 0);
 
-        // first extract fills the single channel slot and advances ack over the first chunk
-        extract_data_n_write_upstream(&up_tx, &mut tcb, nt, &data_tx, &read_notify).unwrap();
-        assert_eq!(tcb.get_ack(), SeqNum(2000));
+        let mut buf = [0; 1000];
+        let mut windows = Vec::new();
+        for _ in 0..8 {
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut buf).await.unwrap();
+            windows.extend(written(&mut up_rx).await.iter().map(|packet| tcp_header_of(packet).window_size));
+        }
+        assert_eq!(windows, [2000, 4000, 6000, 8000]);
+    }
 
-        // channel is full: extract advances ack over the tail and holds it for the reader
-        tcb.add_unordered_packet(SeqNum(2000), vec![3; 500]);
-        tcb.acknowledge_unordered_packets();
-        extract_data_n_write_upstream(&up_tx, &mut tcb, nt, &data_tx, &read_notify).unwrap();
-        assert_eq!(tcb.get_ack(), SeqNum(2500));
-        assert_eq!(tcb.get_available_read_buffer_size(), READ_BUFFER_SIZE - 500);
+    /// RFC 5681 §2: the peer only counts duplicate ACKs that carry an unchanged window, even if
+    /// the application reads in the meantime.
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_acks_keep_the_window() {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        stream.stream_sender().send(peer_segment(1001, local_seq, TcpFlags::ACK, u16::MAX, &[7; 1000])).unwrap();
+        written(&mut up_rx).await;
+        let mut buf = [0; 200];
+        for i in 2..6 {
+            let segment = peer_segment(1001 + i * 1000, local_seq, TcpFlags::ACK, u16::MAX, &[7; 1000]);
+            stream.stream_sender().send(segment).unwrap();
+            let sent = written(&mut up_rx).await;
+            let seen: Vec<_> =
+                sent.iter().map(tcp_header_of).map(|h| (h.acknowledgment_number, h.window_size)).collect();
+            assert_eq!(seen, [(2001, READ_BUFFER_SIZE as u16 - 1000)], "segment {i}");
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut buf).await.unwrap();
+        }
+        // The missing segment opens the window again.
+        stream.stream_sender().send(peer_segment(2001, local_seq, TcpFlags::ACK, u16::MAX, &[7; 1000])).unwrap();
+        let sent = written(&mut up_rx).await;
+        assert_eq!(tcp_header_of(&sent[0]).acknowledgment_number, 7001);
+        assert_eq!(usize::from(tcp_header_of(&sent[0]).window_size), READ_BUFFER_SIZE - 5200);
+    }
 
-        // draining the reader frees a slot, and the next extract flushes the tail
-        let first = data_rx.recv().await.unwrap();
-        assert_eq!(first.len(), 1000);
-        extract_data_n_write_upstream(&up_tx, &mut tcb, nt, &data_tx, &read_notify).unwrap();
-        assert_eq!(tcb.get_ack(), SeqNum(2500));
-        assert_eq!(tcb.get_available_read_buffer_size(), READ_BUFFER_SIZE);
+    /// RFC 6582: one timeout or fast retransmission starts the repair of all losses in the window.
+    #[tokio::test(start_paused = true)]
+    async fn partial_acks_repeat_every_lost_segment_without_further_timeouts() {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        for i in 0..5u8 {
+            stream.write_all(&[i; 100]).await.unwrap();
+        }
+        written(&mut up_rx).await;
+        tokio::time::advance(RTO).await;
+        for i in 0..5u32 {
+            let sent = written(&mut up_rx).await;
+            assert_eq!(sent.len(), 1, "segment {i}");
+            assert_eq!(sent[0].payload.as_deref(), Some(&[i as u8; 100][..]));
+            stream.stream_sender().send(peer_ack(1001, local_seq + (i + 1) * 100)).unwrap();
+        }
+        assert!(written(&mut up_rx).await.is_empty());
+        assert!(stream.tcb.lock().unwrap().is_inflight_queue_empty());
     }
 
     /// A multi-segment upload reaches `read_to_end` whole, whether the peer's FIN arrives on its
@@ -2620,9 +2527,12 @@ mod tests {
         assert_eq!(tcp_header_of(&sent[0]).sequence_number, local_seq);
         assert_eq!(sent[0].payload.as_deref(), Some(&b"first"[..]));
 
-        // ACKing "first" leaves "second" with a restarted 4s timer (Karn's algorithm keeps RTO=4s).
+        // ACKing "first" only shows that "second" was lost as well. It is repeated at once, with a
+        // restarted 4s timer (Karn's algorithm keeps RTO=4s).
         stream.stream_sender().send(peer_ack(1001, local_seq + 5)).unwrap();
-        assert!(written(&mut up_rx).await.is_empty());
+        let sent = written(&mut up_rx).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].payload.as_deref(), Some(&b"second"[..]));
         assert!(advance(Duration::from_secs(4) - Duration::from_millis(1), &mut up_rx).await.is_none());
         tokio::time::advance(Duration::from_millis(1)).await;
         let sent = written(&mut up_rx).await;
@@ -2697,9 +2607,12 @@ mod tests {
             assert!(written(&mut up_rx).await.is_empty());
         }
 
-        // ACKing only the fast-retransmitted segment must NOT collapse current_rto (still 2s).
+        // ACKing only the fast-retransmitted segment repeats the next one, but must NOT collapse
+        // current_rto (still 2s).
         stream.stream_sender().send(peer_segment(peer_seq, local_seq + 4, TcpFlags::ACK, current_win, &[])).unwrap();
-        assert!(written(&mut up_rx).await.is_empty());
+        let next = written(&mut up_rx).await;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].payload.as_deref(), Some(&b"tail"[..]));
         assert!(
             advance(RTO, &mut up_rx).await.is_none(),
             "Karn's algorithm violated: RTO collapsed after Fast Retransmit"
@@ -4424,18 +4337,18 @@ mod tests {
         sender.send(peer_segment(1200, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &expected_600)).unwrap();
         let ack1 = up_rx.recv().await.unwrap();
         assert_eq!(tcp_header_of(&ack1).acknowledgment_number, 1001);
-        assert_eq!(tcp_header_of(&ack1).window_size, 3400);
+        assert_eq!(tcp_header_of(&ack1).window_size, 4000);
 
         // Shorter retransmission at same seq [1200, 1300) and overlapping segments at distinct keys
-        // must not overwrite [1200, 1800) or shrink the advertised window below 3400.
+        // must not overwrite [1200, 1800) or change the advertised window.
         sender.send(peer_segment(1200, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &[0xAA; 100])).unwrap();
         let ack2 = up_rx.recv().await.unwrap();
-        assert_eq!(tcp_header_of(&ack2).window_size, 3400);
+        assert_eq!(tcp_header_of(&ack2).window_size, 4000);
 
         for start in [1200u32, 1250, 1300, 1350, 1400, 1450, 1500] {
             sender.send(peer_segment(start, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &[0xBB; 300])).unwrap();
             let ack = up_rx.recv().await.unwrap();
-            assert_eq!(tcp_header_of(&ack).window_size, 3400);
+            assert_eq!(tcp_header_of(&ack).window_size, 4000);
         }
 
         // Fill the gap [1001, 1200) -> full 799 bytes arrive intact.
@@ -4509,15 +4422,10 @@ mod tests {
         let (stream, mut up_rx, local_seq) = established_with(Some(destroy_tx), config).await;
         let sender = stream.stream_sender();
 
+        // The chunk fills tcb.received completely so the receive window drops to zero.
         let chunk = vec![0xAB; READ_CHUNK];
+        let end_seq = 1001 + READ_CHUNK as u32;
         sender.send(peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &chunk)).unwrap();
-        assert_eq!(acks(&mut up_rx).await, [1001 + READ_CHUNK as u32]);
-
-        // Second chunk fills tcb.received completely so the receive window drops to zero.
-        let end_seq = 1001 + (READ_CHUNK as u32) * 2;
-        sender
-            .send(peer_segment(1001 + READ_CHUNK as u32, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &chunk))
-            .unwrap();
         let zero_win_ack = up_rx.recv().await.unwrap();
         assert_eq!(tcp_header_of(&zero_win_ack).acknowledgment_number, end_seq);
         assert_eq!(tcp_header_of(&zero_win_ack).window_size, 0);
@@ -4532,46 +4440,6 @@ mod tests {
         assert_eq!(acks(&mut up_rx).await, [end_seq + 1]);
         assert!(destroy_rx.try_recv().is_err());
 
-        tokio::time::advance(TWO_MSL).await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        assert_eq!(destroy_rx.try_recv(), Ok(()));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn drop_after_drain_notify_does_not_abort_closing_handshake() {
-        let config = TcpConfig { read_buffer_size: READ_CHUNK, ..TcpConfig::default() };
-        let (destroy_tx, mut destroy_rx) = tokio::sync::oneshot::channel();
-        let (mut stream, mut up_rx, local_seq) = established_with(Some(destroy_tx), config).await;
-        let sender = stream.stream_sender();
-
-        let chunk = vec![0xCD; READ_CHUNK];
-        sender.send(peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &chunk)).unwrap();
-        assert_eq!(acks(&mut up_rx).await, [1001 + READ_CHUNK as u32]);
-
-        let end_seq = 1001 + (READ_CHUNK as u32) * 2;
-        sender
-            .send(peer_segment(1001 + READ_CHUNK as u32, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &chunk))
-            .unwrap();
-        assert_eq!(acks(&mut up_rx).await, [end_seq]);
-
-        // Read one chunk to trigger drain_notify, then drop before the loop services it.
-        let (_, waker) = recording_waker();
-        let mut cx = Context::from_waker(&waker);
-        let mut storage = vec![0u8; READ_CHUNK];
-        let mut buf = tokio::io::ReadBuf::new(&mut storage);
-        assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut buf), Poll::Ready(Ok(()))));
-        assert_eq!(buf.filled().len(), READ_CHUNK);
-
-        drop(stream);
-        let fin = up_rx.recv().await.unwrap();
-        assert!(tcp_header_of(&fin).fin);
-
-        tokio::task::yield_now().await;
-        assert!(destroy_rx.try_recv().is_err(), "drain_notify must not abort the task after drop");
-
-        sender.send(peer_segment(end_seq, local_seq + 1, TcpFlags::ACK | TcpFlags::FIN, u16::MAX, &[])).unwrap();
-        assert_eq!(acks(&mut up_rx).await, [end_seq + 1]);
         tokio::time::advance(TWO_MSL).await;
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;

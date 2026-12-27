@@ -1,13 +1,15 @@
 use super::seqnum::SeqNum;
 use etherparse::TcpHeader;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, VecDeque},
     time::Duration,
 };
 
 pub(super) const MAX_UNACK: u32 = 1024 * 16; // 16KB
 pub(super) const READ_BUFFER_SIZE: usize = 1024 * 16; // 16KB
-pub(super) const READ_CHUNK: usize = 8192; // 8KB, bytes drained from the received queue per handoff
+/// A receive queue with more capacity than this is freed once the reader has emptied it.
+const KEEP_CAPACITY: usize = 1024 * 16;
 pub(super) const MAX_COUNT_FOR_DUP_ACK: usize = 3; // Maximum number of duplicate ACKs before retransmission
 
 /// Retransmission timeout, and the floor RFC 6298 §2.4 rounds a configured one up to
@@ -54,7 +56,7 @@ pub(super) enum PacketType {
 ///   which have been sent to the lower device but not yet acknowledged.
 /// - `unordered_packets` is the bytes stream received from the lower device,
 ///   whose in-sequence part `acknowledge_unordered_packets` acknowledges and moves to `received`.
-/// - `received` is the acknowledged bytes stream, which `take_received` hands to the upstream reader.
+/// - `received` is the acknowledged bytes stream, which `read_received` hands to the upstream reader.
 /// - `send_window_shift` is the peer's window scale, applied to every window the peer advertises,
 ///   and `recv_window_shift` is this stack's own, applied to every window this stack advertises.
 ///   Both are settled by the SYN exchange, and `recv_window_shift` is `None` when the peer's SYN
@@ -81,6 +83,15 @@ pub(crate) struct Tcb {
     unordered_packets: BTreeMap<SeqNum, Vec<u8>>,
     unordered_fin_seq: Option<SeqNum>,
     received: VecDeque<u8>,
+    /// Set once nobody can read any more; arriving data is acknowledged and thrown away.
+    discard_received: bool,
+    /// The acknowledgment number and the right edge of the receive window the peer knows, from
+    /// the last segment sent.
+    sent_ack: Cell<SeqNum>,
+    sent_window_edge: Cell<SeqNum>,
+    /// RFC 6582: `SND.NXT` when a loss was detected. Until it is acknowledged, every partial
+    /// acknowledgment reveals the next lost segment.
+    recover: Option<SeqNum>,
     duplicate_ack_count: usize,
     duplicate_ack_count_helper: SeqNum,
     max_unacked_bytes: u32,
@@ -153,6 +164,10 @@ impl Tcb {
             unordered_packets: BTreeMap::new(),
             unordered_fin_seq: None,
             received: VecDeque::new(),
+            discard_received: false,
+            sent_ack: Cell::new(ack),
+            sent_window_edge: Cell::new(ack),
+            recover: None,
             duplicate_ack_count: 0,
             duplicate_ack_count_helper: seq.into(),
             max_unacked_bytes,
@@ -293,10 +308,11 @@ impl Tcb {
             false
         }
     }
+    /// Out-of-order data lies inside the window and does not reduce it.
     pub(super) fn get_available_read_buffer_size(&self) -> usize {
-        self.read_buffer_size.saturating_sub(self.get_unordered_packets_total_len() + self.received.len())
+        self.read_buffer_size.saturating_sub(self.received.len())
     }
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn get_unordered_packets_total_len(&self) -> usize {
         self.unordered_packets.values().map(|p| p.len()).sum()
     }
@@ -352,15 +368,77 @@ impl Tcb {
         let max_bytes = self
             .unordered_fin_seq
             .map_or(usize::MAX, |fin_seq| if fin_seq <= self.ack { 0 } else { fin_seq.distance(self.ack) as usize });
-        if let Some(data) = self.consume_unordered_packets(max_bytes) {
+        if let Some(data) = self.consume_unordered_packets(max_bytes)
+            && !self.discard_received
+        {
             self.received.extend(data);
         }
     }
 
-    /// Takes up to `max_bytes` of acknowledged data, in sequence order.
-    pub(super) fn take_received(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
-        let len = max_bytes.min(self.received.len());
-        (len > 0).then(|| self.received.drain(..len).collect())
+    /// Takes the usual segment, the next one with nothing missing before it, without a detour
+    /// through the reassembly buffer. Returns whether it did.
+    pub(super) fn receive_in_order(&mut self, seq: SeqNum, payload: &[u8]) -> bool {
+        if seq != self.ack
+            || !self.unordered_packets.is_empty()
+            || self.unordered_fin_seq.is_some()
+            || payload.len() > self.get_available_read_buffer_size()
+        {
+            return false;
+        }
+        if !self.discard_received {
+            self.received.extend(payload);
+        }
+        self.ack += payload.len() as u32;
+        true
+    }
+
+    /// Moves acknowledged data into `buf`. Returns `false` if there is none.
+    pub(super) fn read_received(&mut self, buf: &mut tokio::io::ReadBuf<'_>) -> bool {
+        if self.received.is_empty() {
+            return false;
+        }
+        let len = buf.remaining().min(self.received.len());
+        let (front, back) = self.received.as_slices();
+        let from_front = len.min(front.len());
+        buf.put_slice(&front[..from_front]);
+        buf.put_slice(&back[..len - from_front]);
+        self.received.drain(..len);
+        if self.received.is_empty() && self.received.capacity() > KEEP_CAPACITY {
+            self.received = VecDeque::new();
+        }
+        true
+    }
+
+    pub(super) fn discard_received(&mut self) {
+        self.discard_received = true;
+        self.received = VecDeque::new();
+    }
+
+    /// Records what a segment about to be sent tells the peer.
+    pub(super) fn note_sent(&self, window: u16, is_scaled: bool) {
+        let shift = if is_scaled { self.recv_window_shift.unwrap_or(0) } else { 0 };
+        self.sent_ack.set(self.ack);
+        self.sent_window_edge.set(self.ack + (u32::from(window) << shift));
+    }
+
+    /// Whether data arrived that no segment has acknowledged yet.
+    pub(super) fn is_ack_due(&self) -> bool {
+        self.sent_ack.get() != self.ack
+    }
+
+    /// Whether so much is unacknowledged that waiting for more segments would slow the peer down.
+    pub(super) fn is_ack_urgent(&self) -> bool {
+        self.ack.distance(self.sent_ack.get()) as usize >= self.read_buffer_size / 4
+    }
+
+    /// RFC 9293 §3.8.6.2.2: announces room only in large steps.
+    pub(super) fn is_window_update_due(&self) -> bool {
+        let edge = self.ack + self.get_available_read_buffer_size().min(i32::MAX as usize) as u32;
+        let known = self.sent_window_edge.get();
+        matches!(self.state, TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2)
+            && self.unordered_packets.is_empty()
+            && edge > known
+            && edge.distance(known) as usize >= self.read_buffer_size / 4
     }
 
     pub(super) fn increase_seq(&mut self) {
@@ -450,8 +528,16 @@ impl Tcb {
         self.get_available_read_buffer_size().try_into().unwrap_or(u16::MAX)
     }
     pub(super) fn get_scaled_recv_window(&self) -> u16 {
+        // RFC 5681 §2: only an ACK that repeats the previous window counts as a duplicate, so while
+        // data is missing the window must not follow the reader. Linux waits for its next timeout,
+        // twice as long as the last, after every duplicate ACK it cannot use.
+        let window = if self.unordered_packets.is_empty() || self.is_ack_due() {
+            self.get_available_read_buffer_size()
+        } else {
+            self.sent_window_edge.get().distance(self.ack) as usize
+        };
         // RFC 7323 §2.3: SEG.WND = RCV.WND >> Rcv.Wind.Shift
-        let window = self.get_available_read_buffer_size() >> self.recv_window_shift.unwrap_or(0);
+        let window = window >> self.recv_window_shift.unwrap_or(0);
         window.try_into().unwrap_or(u16::MAX)
     }
     pub(super) fn get_recv_window_shift(&self) -> Option<u8> {
@@ -543,24 +629,19 @@ impl Tcb {
         // RFC 6298 §3: a sample from a retransmitted segment is ambiguous, so only a segment sent
         // once is the measurement §5's note collapses the backed-off timeout on.
         let mut measured = false;
-        if let Some(seq) = self.inflight_packets.iter().find(|(_, p)| p.contains_seq_num(ack - 1)).map(|(&s, _)| s) {
-            let mut inflight_packet = self.inflight_packets.remove(&seq).unwrap();
-            let distance = ack.distance(inflight_packet.seq) as usize;
-            if distance < inflight_packet.payload.len() {
-                inflight_packet.payload.drain(0..distance);
-                inflight_packet.seq = ack;
-                self.inflight_packets.insert(ack, inflight_packet);
-            } else {
-                measured |= inflight_packet.retransmit_count == 0;
+        while let Some(first) = self.inflight_packets.first_entry()
+            && *first.key() < ack
+        {
+            let mut packet = first.remove();
+            let acknowledged = ack.distance(packet.seq) as usize;
+            if acknowledged < packet.payload.len() {
+                packet.payload.drain(..acknowledged);
+                packet.seq = ack;
+                self.inflight_packets.insert(ack, packet);
+                break;
             }
+            measured |= packet.retransmit_count == 0;
         }
-        self.inflight_packets.retain(|_, p| {
-            if ack < p.seq + p.payload.len() as u32 {
-                return true; // keep the packet in the inflight_packets
-            }
-            measured |= p.retransmit_count == 0;
-            false // remove this packet
-        });
         if measured {
             // With no estimator, the computation RFC 6298 §5's note calls for gives the configured
             // timeout back, collapsing whatever §5.5 backed it off to.
@@ -574,6 +655,27 @@ impl Tcb {
 
     pub(crate) fn find_inflight_packet_mut(&mut self, seq: SeqNum) -> Option<&mut InflightPacket> {
         self.inflight_packets.get_mut(&seq)
+    }
+
+    pub(crate) fn begin_recovery(&mut self) {
+        self.recover = Some(self.seq);
+    }
+
+    /// RFC 6582 §3.2: the segment to repeat after `ack` acknowledged some, but not all, of the data
+    /// that was in flight when the loss was detected. Without this every further lost segment
+    /// would cost a retransmission timeout.
+    pub(crate) fn segment_after_partial_ack(&mut self, ack: SeqNum) -> Option<InflightPacket> {
+        if ack >= self.recover? {
+            self.recover = None;
+            return None;
+        }
+        if self.send_window == 0 {
+            return None;
+        }
+        let packet = self.inflight_packets.values_mut().next()?;
+        packet.retransmit_count += 1;
+        packet.send_time = tokio::time::Instant::now();
+        Some(packet.clone())
     }
 
     pub(crate) fn arm_inflight_syn(&mut self, seq: SeqNum) {
@@ -790,6 +892,9 @@ impl Tcb {
         }
         packet.send_time = tokio::time::Instant::now(); // restart the timer, per RFC 6298 §5.6
         let packet = packet.clone();
+        if self.send_window > 0 {
+            self.begin_recovery();
+        }
         self.backoff_rto(); // back off the timer, per RFC 6298 §5.5
         (Some(packet), false)
     }
@@ -816,6 +921,14 @@ impl Tcb {
 
     pub fn is_send_buffer_full(&self) -> bool {
         self.get_usable_send_window() == 0
+    }
+
+    /// Whether a writer that ran out of window should continue. Waiting for a quarter of it keeps
+    /// the writer from waking up for every ACK; with nothing in flight no further ACK would come.
+    pub(super) fn is_writer_ready(&self) -> bool {
+        let usable = self.get_usable_send_window();
+        usable > 0
+            && (self.inflight_packets.is_empty() || usable >= self.max_unacked_bytes.min(self.get_send_window()) / 4)
     }
 }
 
@@ -886,9 +999,6 @@ impl InflightPacket {
             probed_zero_window: false,
         }
     }
-    pub(crate) fn contains_seq_num(&self, seq: SeqNum) -> bool {
-        self.seq <= seq && seq < self.seq + self.payload.len() as u32
-    }
     pub(crate) fn is_timed_out(&self, rto: Duration) -> bool {
         self.send_time.elapsed() >= rto
     }
@@ -955,18 +1065,6 @@ mod tests {
     }
 
     // --- In-flight packet & queue tests ---
-
-    #[rstest]
-    #[case(u32::MAX - 1, true)]
-    #[case(u32::MAX, true)]
-    #[case(0, true)]
-    #[case(1, true)]
-    #[case(2, true)]
-    #[case(3, false)]
-    fn test_in_flight_packet(#[case] seq: u32, #[case] expected: bool) {
-        let p = InflightPacket::new((u32::MAX - 1).into(), vec![10, 20, 30, 40, 50]);
-        assert_eq!(p.contains_seq_num(seq.into()), expected);
-    }
 
     #[test]
     fn test_update_inflight_packet_queue() {
@@ -1313,6 +1411,7 @@ mod tests {
 
         // the advertised window shrinks as the buffer fills
         tcb.add_unordered_packet(SeqNum(1000), vec![0; buffer - 1000]);
+        tcb.acknowledge_unordered_packets();
         assert_eq!(usize::from(tcb.get_scaled_recv_window()), 1000 >> 5);
     }
 
@@ -1412,7 +1511,7 @@ mod tests {
         assert!(tcb.add_unordered_packet(SeqNum(1100), long_seg.clone()));
         assert!(tcb.add_unordered_packet(SeqNum(1100), vec![0xAA; 100]));
         assert_eq!(tcb.get_unordered_packets_total_len(), 400);
-        assert_eq!(tcb.get_available_read_buffer_size(), 600);
+        assert_eq!(tcb.get_available_read_buffer_size(), 1000);
 
         // Overlapping segments at distinct keys never double-count in the receive window.
         assert!(tcb.add_unordered_packet(SeqNum(1200), vec![0xBB; 200])); // strictly inside [1100, 1500)
@@ -1421,7 +1520,7 @@ mod tests {
         assert_eq!(tcb.get_unordered_packets_total_len(), 500);
         assert!(tcb.add_unordered_packet(SeqNum(1050), vec![0xDD; 650])); // spans [1050, 1700)
         assert_eq!(tcb.get_unordered_packets_total_len(), 650);
-        assert_eq!(tcb.get_available_read_buffer_size(), 350);
+        assert_eq!(tcb.get_available_read_buffer_size(), 1000);
 
         // Gap filler [1000, 1050) fits and delivers contiguous data with preserved [1100, 1500).
         assert!(tcb.add_unordered_packet(SeqNum(1000), vec![0xEE; 50]));
