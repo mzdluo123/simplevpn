@@ -155,7 +155,11 @@ pub(crate) async fn udp(conn: &mut Tunnel, early: &[u8], access: &AccessPolicy, 
     let mut records = Records::default();
     records.extend(early);
     let (mut received, mut frame) = (Vec::new(), Vec::new());
+    // `try_send_to` drops the datagram unless readiness was seen before.
     v4.writable().await?;
+    if let Some(v6) = &v6 {
+        v6.writable().await?;
+    }
     let mut idle_at = Instant::now() + UDP_IDLE;
     loop {
         if !send_datagrams(&mut records, &v4, v6.as_ref(), access) {
