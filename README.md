@@ -94,7 +94,7 @@ sudo tunnel-server bootstrap                # 输出引导链接和二维码，�
 
 | 文件 | 内容 |
 | --- | --- |
-| [`/etc/tunnel/server.toml`](deploy/server.toml) | 监听地址、密钥、解析器、默认保活间隔、固定发送速率、允许访问的内网网段；修改后要重启服务 |
+| [`/etc/tunnel/server.toml`](deploy/server.toml) | 监听地址、密钥、解析器、默认保活间隔、固定发送速率、允许访问的内网网段、SOCKS5 出口；修改后要重启服务 |
 | [`/etc/tunnel/client.json`](deploy/client.json) | 下发给客户端的配置，修改后要运行 `config publish` |
 
 `client.json` 的字段：
@@ -129,6 +129,26 @@ brutal_mbps = { wifi = 200, cellular = 50 }
 - 中间盒如果会终结 TCP，速率只作用于服务器到中间盒这一段。
 - 只支持 v2，v1 无法让多条连接共享速率。模块没有加载或版本过低时，服务器会记录错误并继续用系统的拥塞控制；装好模块后要重启服务。
 - 用 `brutalctl` 设置的锁定规则优先于这里的速率。
+
+### 经 SOCKS5 代理出网
+
+默认由服务器直接连接目标。要改用代理的出口，在 `/etc/tunnel/server.toml` 的**末尾**加上下面这段，然后重启服务。客户端不用改动。
+
+```toml
+[socks5]
+address = "127.0.0.1:1080"   # IP 或域名，加端口
+username = "name"            # 代理不需要密码时，两项都不写
+password = "secret"
+udp = true                   # 默认 true
+dns = true                   # 默认 false
+```
+
+- TCP 都走代理。代理连不上时，连接失败，不会改为直连。
+- UDP 在代理支持 `UDP ASSOCIATE` 时走代理。代理拒绝 UDP 或 `udp = false` 时**直连，目标会看到服务器的 IP**。
+- `dns = true` 时经代理连接 `resolver`，要把它改成支持 TCP 的公共解析器，例如 `resolver = "1.1.1.1:53"`。`false` 时由服务器直接连接。
+- `allow_networks` 里的网段始终直连。
+- 用户名和密码以明文发给代理。代理不在本机时，应经可信网络连接。
+- 启动时会检查代理，结果用 `journalctl -u tunnel-server | grep socks5` 查看。运行中连不上代理时，定期统计里的失败类型是 `NotConnected`。
 
 ### 更换服务器密钥
 

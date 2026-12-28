@@ -247,12 +247,12 @@ class Internet:
 class Resolver:
     """Minimal DNS over TCP server standing in for Unbound."""
 
-    def __init__(self):
-        self.queries = []
-        Loop("srv", self.main)
+    def __init__(self, ns="srv", address="127.0.0.1"):
+        self.address, self.queries = address, []
+        Loop(ns, self.main)
 
     async def main(self):
-        await asyncio.start_server(self.handle, "127.0.0.1", 53)
+        await asyncio.start_server(self.handle, self.address, 53)
 
     async def handle(self, reader, writer):
         with contextlib.suppress(OSError, asyncio.IncompleteReadError):
@@ -268,6 +268,96 @@ class Resolver:
                 answer = query[:2] + b"\x81\x80" + struct.pack("!4H", 1, count, 0, 0) + query[12:end]
                 answer += (b"\xc0\x0c" + struct.pack("!2HIH", qtype, 1, 77, len(rdata)) + rdata) * count
                 writer.write(struct.pack("!H", len(answer)) + answer)
+
+
+class SocksProxy:
+    """SOCKS5 proxy on the internet. Targets see its address instead of the server's."""
+
+    def __init__(self, udp=True, password=None):
+        self.udp, self.password = udp, password
+        self.requests, self.controls = [], []
+        self.loop = Loop("inet", self.main)
+
+    async def main(self):
+        self.listener = await asyncio.start_server(self.handle, INET2, 1080)
+
+    def stop(self):
+        def close():
+            self.listener.close()
+            for writer in self.controls:
+                writer.transport.abort()
+
+        self.loop.loop.call_soon_threadsafe(close)
+
+    async def handle(self, reader, writer):
+        self.controls.append(writer)
+        with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+            await self.serve(reader, writer)
+        writer.close()
+
+    async def serve(self, reader, writer):
+        methods = await reader.readexactly((await reader.readexactly(2))[1])
+        method = 2 if self.password else 0
+        assert method in methods
+        writer.write(bytes([5, method]))
+        if self.password:
+            given = [(await reader.readexactly(n)) for n in (await reader.readexactly(2))[1:]]
+            given += [await reader.readexactly((await reader.readexactly(1))[0])]
+            good = given == [text.encode() for text in self.password]
+            writer.write(bytes([1, not good]))
+            if not good:
+                return
+        _, command, _, kind = await reader.readexactly(4)
+        host = socket.inet_ntop(*((socket.AF_INET, await reader.readexactly(4)) if kind == 1 else (socket.AF_INET6, await reader.readexactly(16))))
+        port = struct.unpack("!H", await reader.readexactly(2))[0]
+        self.requests.append((command, host, port))
+        if command == 3:
+            return await self.associate(reader, writer)
+        try:
+            up_reader, up_writer = await asyncio.open_connection(host, port, local_addr=(INET2, 0))
+        except OSError:
+            return writer.write(b"\5\5\0\1" + bytes(6))
+        # The length of a domain has to be respected, or the stream is out of step.
+        writer.write(b"\5\0\0\3\5proxy\0\0")
+
+        async def pump(src, dst):
+            while data := await src.read(65536):
+                dst.write(data)
+                await dst.drain()
+            dst.write_eof()
+
+        await asyncio.gather(pump(reader, up_writer), pump(up_reader, writer), return_exceptions=True)
+        up_writer.close()
+
+    async def associate(self, reader, writer):
+        if not self.udp:
+            return writer.write(b"\5\7\0\1" + bytes(6))
+        ends = {}
+
+        class End(asyncio.DatagramProtocol):
+            def __init__(self, name):
+                self.name = name
+
+            def connection_made(self, transport):
+                ends[self.name] = transport
+
+            def datagram_received(self, data, addr):
+                if self.name == "near":
+                    ends["client"] = addr
+                    assert data[:4] == b"\0\0\0\1"
+                    ends["far"].sendto(data[10:], (socket.inet_ntoa(data[4:8]), struct.unpack("!H", data[8:10])[0]))
+                else:
+                    head = b"\0\0\0\1" + socket.inet_aton(addr[0]) + struct.pack("!H", addr[1])
+                    ends["near"].sendto(head + data, ends["client"])
+
+        for name in ("near", "far"):
+            await asyncio.get_running_loop().create_datagram_endpoint(lambda: End(name), local_addr=(INET2, 0))
+        # An unspecified address stands for the one of the proxy.
+        port = ends["near"].get_extra_info("sockname")[1]
+        writer.write(b"\5\0\0\1" + bytes(4) + struct.pack("!H", port))
+        await reader.read(1)
+        ends["near"].close()
+        ends["far"].close()
 
 
 class PublicDns:
@@ -1162,6 +1252,121 @@ def test_up_configures_and_restores_the_system(w):
     command = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", *options, "--profile", w.tmp / "profile.json", "logout"]
     sh(*command)
     assert device not in w.admin("device", "list", "alice") and not (w.tmp / "profile.json").exists()
+
+
+SERVER = "8.8.0.1"
+INTERNAL = "8.8.0.4"
+
+
+def use_proxy(w, text):
+    """Restarts the server and starts targets on port 13 that tell who contacted them."""
+    ip("inet", "addr", "add", f"{INTERNAL}/24", "dev", "tosrv")
+
+    class Udp(asyncio.DatagramProtocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def datagram_received(self, data, addr):
+            self.transport.sendto(addr[0].encode(), addr)
+
+    async def tell(reader, writer):
+        writer.write(writer.get_extra_info("peername")[0].encode())
+        writer.close()
+
+    async def serve():
+        for host in (INET, INTERNAL):
+            await asyncio.start_server(tell, host, 13)
+            await asyncio.get_running_loop().create_datagram_endpoint(Udp, local_addr=(host, 13))
+
+    asyncio.run_coroutine_threadsafe(serve(), w.internet.loop.loop).result(5)
+    w.config.write_text(f'{w.config.read_text()}allow_networks = ["{INTERNAL}/32"]\n{text}')
+    w.server.terminate()
+    w.server.wait()
+    w.start_server()
+
+
+def tcp_source(host=INET):
+    with connect(13, host) as sock:
+        return read_all(sock).decode()
+
+
+def udp_source(host=INET):
+    with client_socket(socket.SOCK_DGRAM, timeout=3) as sock:
+        sock.sendto(b"who", (host, 13))
+        return sock.recv(100).decode()
+
+
+def resolve(name):
+    with client_socket(socket.SOCK_DGRAM, timeout=3) as sock:
+        sock.sendto(dns_query(1, name), ("198.18.0.2", 53))
+        assert sock.recv(4096).endswith(socket.inet_aton(INET))
+
+
+def server_log(w, text):
+    end = time.monotonic() + 5
+    while text not in (log := (w.tmp / "server.log").read_text()):
+        assert time.monotonic() < end, log
+        time.sleep(0.05)
+
+
+def test_socks5_carries_everything_but_internal_networks(w):
+    proxy, dns = SocksProxy(password=("name", "secret")), Resolver("inet", INET)
+    login = 'username = "name"\npassword = "secret"\n'
+    use_proxy(w, f'resolver = "{INET}:53"\n[socks5]\naddress = "{INET2}:1080"\n{login}dns = true\n')
+    server_log(w, "socks5: ready, including UDP")
+    assert (tcp_source(), udp_source()) == (INET2, INET2)
+    assert (tcp_source(INTERNAL), udp_source(INTERNAL)) == (SERVER, SERVER)
+    assert not any(host == INTERNAL for _, host, _ in proxy.requests)
+    resolve("proxied.example.com")
+    assert ("proxied.example.com", 1) in dns.queries and (1, INET, 53) in proxy.requests
+    assert not w.resolver.queries
+    test_udp_uses_one_public_port_for_all_peers(w)
+    test_both_directions_at_once(w)
+    test_refused_and_forbidden_targets_are_resets(w)
+
+    # Nothing may leave directly while the proxy is down.
+    proxy.stop()
+    time.sleep(0.5)
+    with connect(13) as sock:
+        expect_reset(lambda: read_all(sock))
+    try:
+        source = udp_source()
+    except TimeoutError:
+        source = None
+    assert source is None, source
+    SocksProxy(password=("name", "secret"))
+    assert (tcp_source(), udp_source()) == (INET2, INET2)
+
+
+def test_socks5_without_udp_sends_datagrams_directly(w):
+    proxy = SocksProxy(udp=False)
+    use_proxy(w, f'[socks5]\naddress = "{INET2}:1080"\n')
+    server_log(w, "refuses UDP")
+    assert (tcp_source(), udp_source()) == (INET2, SERVER)
+    test_udp_uses_one_public_port_for_all_peers(w)
+    resolve("direct.example.com")
+    assert ("direct.example.com", 1) in w.resolver.queries
+    assert not any(port == 53 for _, _, port in proxy.requests)
+
+
+def test_socks5_settings(w):
+    SocksProxy(password=("name", "secret"))
+    start = f'[socks5]\naddress = "{INET2}:1080"\n'
+    plain = w.config.read_text()
+    for bad in ('[socks5]\naddress = "127.0.0.1"\n', start + 'username = "name"\n', start + 'username = ""\npassword = "x"\n'):
+        w.config.write_text(plain + bad)
+        assert "socks5: " in w.admin("user", "list", ok=False)
+    w.config.write_text(plain)
+    use_proxy(w, start + 'username = "name"\npassword = "secret"\nudp = false\n')
+    server_log(w, "UDP is sent directly as configured")
+    assert (tcp_source(), udp_source()) == (INET2, SERVER)
+    w.config.write_text(w.config.read_text().replace('"secret"', '"wrong"'))
+    w.server.terminate()
+    w.server.wait()
+    w.start_server()
+    server_log(w, "wrong user name or password")
+    with connect(13) as sock:
+        expect_reset(lambda: read_all(sock))
 
 
 def test_wrong_passwords_and_device_limit(w):

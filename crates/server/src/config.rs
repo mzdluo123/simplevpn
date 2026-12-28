@@ -54,6 +54,42 @@ impl BrutalMbps {
     }
 }
 
+/// Proxy for all connections to public targets.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Socks5 {
+    /// IP address or domain, and port.
+    pub address: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// Without it, or if the proxy refuses, datagrams are sent directly.
+    #[serde(default = "default_true")]
+    pub udp: bool,
+    /// Whether `resolver` is reached through the proxy as well.
+    #[serde(default)]
+    pub dns: bool,
+}
+
+impl Socks5 {
+    fn validate(&self) -> Result<()> {
+        let port = self.address.rsplit_once(':').filter(|(host, _)| !host.is_empty()).map(|(_, port)| port.parse());
+        if !matches!(port, Some(Ok(1u16..))) {
+            return Err("socks5: address must look like 127.0.0.1:1080".into());
+        }
+        if self.username.is_some() != self.password.is_some() {
+            return Err("socks5: username and password belong together".into());
+        }
+        if [&self.username, &self.password].into_iter().flatten().any(|text| !(1..=255).contains(&text.len())) {
+            return Err("socks5: username and password must have 1 to 255 bytes".into());
+        }
+        Ok(())
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// `/etc/tunnel/server.toml`
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +115,7 @@ pub struct ServerConfig {
     /// Internal ranges that clients may reach despite the default ban.
     #[serde(default)]
     pub allow_networks: Vec<String>,
+    pub socks5: Option<Socks5>,
 }
 
 fn default_path() -> String {
@@ -108,6 +145,9 @@ impl ServerConfig {
         let brutal = config.brutal_mbps;
         if [brutal.wifi, brutal.cellular].into_iter().flatten().any(|mbps| !(1..=MAX_MBPS).contains(&mbps)) {
             return Err(format!("brutal_mbps must be between 1 and {MAX_MBPS}").into());
+        }
+        if let Some(proxy) = &config.socks5 {
+            proxy.validate()?;
         }
         config.allowed_ranges()?;
         Ok(config)

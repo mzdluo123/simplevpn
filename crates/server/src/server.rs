@@ -132,6 +132,7 @@ impl Server {
         tokio::spawn(self.clone().serve_control(control));
         tokio::spawn(self.clone().report());
         tokio::spawn(self.clone().expire_sessions());
+        tokio::spawn(self.clone().check_proxy());
         if self.registry.config().is_none() {
             log::warn!("no configuration published yet; devices cannot sign in");
         }
@@ -254,14 +255,20 @@ impl Server {
         }
         let Ok(mut conn) = Conn::accept(stream, answer, rest, self.window.clone()).await else { return };
         let conn = &mut conn;
+        let proxy = self.config.socks5.as_ref();
         let result = match mode {
             Mode::Tcp => {
                 let Some(target) = target else { return };
                 let member = device.keepalive.join(keep, Duration::from_secs(ping_seconds.into()));
-                sessions::tcp(conn, &target, &early, &member, &self.access).await
+                sessions::tcp(conn, &target, &early, &member, &self.access, proxy).await
             }
-            Mode::Udp => sessions::udp(conn, &early, &self.access, self.config.ipv6).await,
-            Mode::Dns => sessions::dns(conn, &early, self.config.resolver, self.config.ipv6).await,
+            Mode::Udp => {
+                sessions::udp(conn, &early, &self.access, self.config.ipv6, proxy.filter(|proxy| proxy.udp)).await
+            }
+            Mode::Dns => {
+                let proxy = proxy.filter(|proxy| proxy.dns);
+                sessions::dns(conn, &early, self.config.resolver, self.config.ipv6, proxy).await
+            }
             Mode::Probe => sessions::probe(conn, early).await,
             Mode::Config => sessions::config(self, conn, early, device).await,
             // A device that is signed in already has no reason to use this mode.
@@ -291,6 +298,21 @@ impl Server {
                 );
                 last = now;
             }
+        }
+    }
+
+    /// Tells the administrator what to expect. The proxy may also start later than the server.
+    async fn check_proxy(self: Arc<Self>) {
+        let Some(proxy) = &self.config.socks5 else { return };
+        if proxy.dns && self.config.resolver.ip().is_loopback() {
+            log::warn!("socks5: dns is on, so the resolver's loopback address is that of the proxy's host");
+        }
+        match timeout(REQUEST_TIMEOUT, proxy.associate()).await {
+            Err(_) => log::error!("socks5: the proxy does not answer"),
+            Ok(Err(err)) => log::error!("socks5: {err}"),
+            Ok(Ok(_)) if !proxy.udp => log::info!("socks5: ready, UDP is sent directly as configured"),
+            Ok(Ok(Some(_))) => log::info!("socks5: ready, including UDP"),
+            Ok(Ok(None)) => log::warn!("socks5: ready, but the proxy refuses UDP, which is sent directly"),
         }
     }
 

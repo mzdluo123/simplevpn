@@ -26,10 +26,12 @@ use zeroize::Zeroizing;
 use crate::{
     Result,
     access::AccessPolicy,
+    config::Socks5,
     db::{Enrolled, NewDevice},
     device::Device,
     keepalive::Member,
     server::Server,
+    socks5::{self, Association},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,14 +48,23 @@ const MAX_UDP_BACKLOG: usize = 64 * 1024;
 
 type Tunnel = Conn<TcpStream>;
 
-async fn connect_target(target: &Address, access: &AccessPolicy) -> io::Result<TcpStream> {
+async fn connect(addr: SocketAddr, proxy: Option<&Socks5>) -> io::Result<TcpStream> {
+    match proxy {
+        Some(proxy) => proxy.connect(addr).await,
+        None => TcpStream::connect(addr).await,
+    }
+}
+
+async fn connect_target(target: &Address, access: &AccessPolicy, proxy: Option<&Socks5>) -> io::Result<TcpStream> {
     let addresses: Vec<SocketAddr> = match &target.host {
         Host::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
         Host::Domain(name) => tokio::net::lookup_host((name.as_str(), target.port)).await?.collect(),
     };
     let mut last = io::Error::new(io::ErrorKind::PermissionDenied, "address not allowed");
     for addr in addresses.into_iter().filter(|addr| access.permits(addr.ip())) {
-        match TcpStream::connect(addr).await {
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        // The proxy may be elsewhere and would not find the server's internal networks.
+        match connect(addr, proxy.filter(|_| !access.is_internal(addr.ip()))).await {
             Ok(stream) => return Ok(stream),
             Err(err) => last = err,
         }
@@ -88,8 +99,9 @@ pub(crate) async fn tcp(
     early: &[u8],
     member: &Member,
     access: &AccessPolicy,
+    proxy: Option<&Socks5>,
 ) -> io::Result<()> {
-    let mut stream = timeout(CONNECT_TIMEOUT, connect_target(target, access)).await??;
+    let mut stream = timeout(CONNECT_TIMEOUT, connect_target(target, access, proxy)).await??;
     let socket = socket2::SockRef::from(&stream);
     socket.set_tcp_nodelay(true)?;
     socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(TARGET_KEEPALIVE))?;
@@ -109,24 +121,36 @@ pub(crate) async fn tcp(
     }
 }
 
+struct UdpSockets {
+    v4: UdpSocket,
+    v6: Option<UdpSocket>,
+    /// Carries everything except internal networks if present.
+    proxy: Option<Association>,
+}
+
 /// Sends every complete datagram in `records`. `false` means the client broke the protocol.
-fn send_datagrams(records: &mut Records, v4: &UdpSocket, v6: Option<&UdpSocket>, access: &AccessPolicy) -> bool {
+fn send_datagrams(records: &mut Records, sockets: &UdpSockets, access: &AccessPolicy, frame: &mut Vec<u8>) -> bool {
     while let Some(record) = records.next_record() {
         let Some((Address { host: Host::Ip(ip), port }, payload)) = Address::decode(record) else { return false };
         let ip = ip.to_canonical();
         if !access.permits(ip) {
             continue;
         }
-        let socket = if ip.is_ipv4() { Some(v4) } else { v6 };
-        if let Some(socket) = socket {
-            // Datagrams may be lost anywhere, so errors need no reaction.
-            let _ = socket.try_send_to(payload, SocketAddr::new(ip, port));
+        let target = SocketAddr::new(ip, port);
+        // Datagrams may be lost anywhere, so errors need no reaction.
+        if let Some(proxy) = &sockets.proxy
+            && !access.is_internal(ip)
+        {
+            socks5::wrap_datagram(target, payload, frame);
+            let _ = proxy.socket.try_send(frame);
+        } else if let Some(socket) = if ip.is_ipv4() { Some(&sockets.v4) } else { sockets.v6.as_ref() } {
+            let _ = socket.try_send_to(payload, target);
         }
     }
     true
 }
 
-fn receive_datagrams(socket: &UdpSocket, conn: &mut Tunnel, frame: &mut Vec<u8>) -> io::Result<()> {
+fn receive_datagrams(socket: &UdpSocket, proxied: bool, conn: &mut Tunnel, frame: &mut Vec<u8>) -> io::Result<()> {
     thread_local! {
         static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; 65536]);
     }
@@ -139,8 +163,10 @@ fn receive_datagrams(socket: &UdpSocket, conn: &mut Tunnel, frame: &mut Vec<u8>)
                 // ICMP errors of earlier datagrams surface here.
                 Err(_) => continue,
             };
+            let datagram = if proxied { socks5::unwrap_datagram(&buf[..len]) } else { Some((from, &buf[..len])) };
+            let Some((from, payload)) = datagram else { continue };
             frame.clear();
-            if conn.pending_out() <= MAX_UDP_BACKLOG && encode_datagram(from, &buf[..len], frame) {
+            if conn.pending_out() <= MAX_UDP_BACKLOG && encode_datagram(from, payload, frame) {
                 conn.try_queue(frame)?;
             }
         }
@@ -149,22 +175,38 @@ fn receive_datagrams(socket: &UdpSocket, conn: &mut Tunnel, frame: &mut Vec<u8>)
 }
 
 /// One public port per connection for all peers, as NAT traversal requires.
-pub(crate) async fn udp(conn: &mut Tunnel, early: &[u8], access: &AccessPolicy, ipv6: bool) -> io::Result<()> {
-    let v4 = UdpSocket::bind("0.0.0.0:0").await?;
-    let v6 = if ipv6 { UdpSocket::bind("[::]:0").await.ok() } else { None };
+pub(crate) async fn udp(
+    conn: &mut Tunnel,
+    early: &[u8],
+    access: &AccessPolicy,
+    ipv6: bool,
+    proxy: Option<&Socks5>,
+) -> io::Result<()> {
+    let mut sockets = UdpSockets {
+        v4: UdpSocket::bind("0.0.0.0:0").await?,
+        v6: if ipv6 { UdpSocket::bind("[::]:0").await.ok() } else { None },
+        proxy: match proxy {
+            Some(proxy) => timeout(CONNECT_TIMEOUT, proxy.associate()).await??,
+            None => None,
+        },
+    };
     let mut records = Records::default();
     records.extend(early);
     let (mut received, mut frame) = (Vec::new(), Vec::new());
     // `try_send_to` drops the datagram unless readiness was seen before.
-    v4.writable().await?;
-    if let Some(v6) = &v6 {
+    sockets.v4.writable().await?;
+    if let Some(v6) = &sockets.v6 {
         v6.writable().await?;
+    }
+    if let Some(proxy) = &sockets.proxy {
+        proxy.socket.writable().await?;
     }
     let mut idle_at = Instant::now() + UDP_IDLE;
     loop {
-        if !send_datagrams(&mut records, &v4, v6.as_ref(), access) {
+        if !send_datagrams(&mut records, &sockets, access, &mut frame) {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let UdpSockets { v4, v6, proxy } = &mut sockets;
         tokio::select! {
             more = conn.recv(&mut received) => {
                 if !more? {
@@ -175,11 +217,15 @@ pub(crate) async fn udp(conn: &mut Tunnel, early: &[u8], access: &AccessPolicy, 
             }
             ready = v4.readable() => {
                 ready?;
-                receive_datagrams(&v4, conn, &mut frame)?;
+                receive_datagrams(v4, false, conn, &mut frame)?;
             }
             ready = async { v6.as_ref().unwrap().readable().await }, if v6.is_some() => {
                 ready?;
-                receive_datagrams(v6.as_ref().unwrap(), conn, &mut frame)?;
+                receive_datagrams(v6.as_ref().unwrap(), false, conn, &mut frame)?;
+            }
+            ready = async { proxy.as_mut().unwrap().readable().await }, if proxy.is_some() => {
+                ready?;
+                receive_datagrams(&proxy.as_ref().unwrap().socket, true, conn, &mut frame)?;
             }
             () = sleep_until(idle_at) => return Ok(()),
         }
@@ -201,9 +247,15 @@ fn frame_message(message: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// DNS over TCP to the local resolver. It may close idle connections, so one is opened whenever
-/// a query needs it.
-pub(crate) async fn dns(conn: &mut Tunnel, early: &[u8], resolver: SocketAddr, ipv6: bool) -> io::Result<()> {
+/// DNS over TCP to the resolver. It may close idle connections, so one is opened whenever a query
+/// needs it.
+pub(crate) async fn dns(
+    conn: &mut Tunnel,
+    early: &[u8],
+    resolver: SocketAddr,
+    ipv6: bool,
+    proxy: Option<&Socks5>,
+) -> io::Result<()> {
     let (mut queries, mut answers) = (Records::default(), Records::default());
     queries.extend(early);
     let (mut received, mut buf) = (Vec::new(), Vec::with_capacity(4096));
@@ -217,7 +269,7 @@ pub(crate) async fn dns(conn: &mut Tunnel, early: &[u8], resolver: SocketAddr, i
             }
             let upstream = match &mut stream {
                 Some(stream) => stream,
-                none => none.insert(timeout(CONNECT_TIMEOUT, TcpStream::connect(resolver)).await??),
+                none => none.insert(timeout(CONNECT_TIMEOUT, connect(resolver, proxy)).await??),
             };
             upstream.set_nodelay(true)?;
             upstream.write_all(&frame_message(query)).await?;

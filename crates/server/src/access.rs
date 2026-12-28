@@ -99,10 +99,12 @@ impl AccessPolicy {
         if ip.is_ipv6() && !self.ipv6 {
             return false;
         }
-        if self.allowed.iter().any(|range| range.contains(ip)) {
-            return true;
-        }
-        !self.own.contains(&ip) && !DENIED.iter().any(|range| range.contains(ip))
+        self.is_internal(ip) || !self.own.contains(&ip) && !DENIED.iter().any(|range| range.contains(ip))
+    }
+
+    /// Whether the address is in a range that was allowed explicitly.
+    pub fn is_internal(&self, ip: IpAddr) -> bool {
+        self.allowed.iter().any(|range| range.contains(ip))
     }
 }
 
