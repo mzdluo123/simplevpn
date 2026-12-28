@@ -281,12 +281,12 @@ async fn client_config(command: ConfigCommand, config: &config::ServerConfig) ->
     let mut db = Database::open(&config.database)?;
     match command {
         ConfigCommand::Publish { force } => {
-            let new = publish::read(&config.client_config)?;
+            let new = publish::read(&config.client_config, config.ipv6)?;
             let checked = publish::check_endpoints(&new, &config.keys()?, |line| println!("{line}")).await;
             if !force {
                 checked?;
             }
-            let version = db.publish(&new)?;
+            let version = db.publish(new)?;
             apply(config).await?;
             println!("Version {version} published.");
         }

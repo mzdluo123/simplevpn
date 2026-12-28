@@ -70,6 +70,14 @@ sudo tunnel-server bootstrap                # 输出引导链接和二维码，�
 
 入口地址可以是 IP 或域名。公网 IP 会变时（例如家庭宽带）用域名配合 DDNS：客户端一直使用解析到的地址，连接失败或换网后才重新解析。旧版客户端只接受 IP，要先更新客户端，再发布域名。
 
+### IPv6
+
+入口和出口独立。用户可以通过 IPv4 入口访问 IPv6 网站，也可以通过 IPv6 入口访问 IPv4 网站。
+
+- **入口**：新安装的 `server.toml` 使用 `listen = "[::]:9443"`，同时监听 IPv4 和 IPv6；内核不支持 IPv6 时回退到 IPv4。升级不会改动原来的 `0.0.0.0:9443`（仅 IPv4）。开启双栈前检查 IPv6 防火墙规则。如果入口是中间盒，域名的 AAAA 记录应指向能接收 IPv6 的中间盒。
+- **域名选路**：客户端优先尝试 IPv6，不通时快速尝试 IPv4，记住先连通的地址。换网或连接失败后重新解析。`client.json` 中的 IPv6 地址直接写成 `"address": "2001:db8::1"`，端口另填。
+- **出口**：确认服务器能访问 IPv6 网站后，在 `/etc/tunnel/server.toml` 中设置 `ipv6 = true`，执行 `sudo systemctl restart tunnel-server`。服务器自动更新已发布配置，不需要再运行 `config publish`。旧 `client.json` 中的 `ipv6` 不再生效。默认关闭时，隧道拒绝 IPv6 目标，AAAA 查询返回空记录。
+
 ### 管理命令
 
 | 命令 | 作用 |
@@ -93,7 +101,6 @@ sudo tunnel-server bootstrap                # 输出引导链接和二维码，�
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
 | `endpoints` | 必填 | 入口列表，按顺序尝试；`address` 是 IP 或域名；`host` 只是 HTTP 头，可以与地址不同 |
-| `ipv6` | `false` | 服务器有 IPv6 时才开启，要与 `server.toml` 一致 |
 | `block_quic` | `true` | 是否拒绝 QUIC |
 | `keep_ports` | 5223、5228–5230 | 始终保活的目标端口，用于推送 |
 | `window_kb` | 256 / 1024 | 接收窗口的初始值和上限；高延迟网络可以提高上限 |

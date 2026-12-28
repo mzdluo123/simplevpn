@@ -219,21 +219,46 @@ impl Database {
     }
 
     /// Stores a configuration under the next version number.
-    pub fn publish(&mut self, config: &ClientConfig) -> Result<u32> {
+    pub fn publish(&mut self, mut config: ClientConfig) -> Result<u32> {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::insert_config(&tx, &mut config)?;
+        tx.commit()?;
+        Ok(config.version)
+    }
+
+    /// Reissue only the last published settings, never an unreviewed client.json. Hold the
+    /// writer lock across the read and insert so a concurrent publish cannot be rolled back.
+    pub(crate) fn startup_config(&mut self, ipv6: bool) -> Result<Option<ClientConfig>> {
+        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut current = Self::latest_config(&tx)?;
+        if let Some(config) = &mut current
+            && config.ipv6 != ipv6
+        {
+            config.ipv6 = ipv6;
+            Self::insert_config(&tx, config)?;
+        }
+        tx.commit()?;
+        Ok(current)
+    }
+
+    fn insert_config(tx: &rusqlite::Transaction<'_>, config: &mut ClientConfig) -> Result<()> {
         let version: u32 = tx.query_row("SELECT coalesce(max(version), 0) + 1 FROM configs", [], |row| row.get(0))?;
-        let json = serde_json::to_string(&ClientConfig { version, ..config.clone() })?;
+        config.version = version;
+        let json = serde_json::to_string(config)?;
         tx.execute(
             "INSERT INTO configs (version, json, published_at) VALUES (?, ?, ?)",
             params![version, json, unix_now() as i64],
         )?;
-        tx.commit()?;
-        Ok(version)
+        Ok(())
     }
 
     pub fn current_config(&self) -> Result<Option<ClientConfig>> {
+        Self::latest_config(&self.0)
+    }
+
+    fn latest_config(db: &Connection) -> Result<Option<ClientConfig>> {
         let query = "SELECT json FROM configs ORDER BY version DESC LIMIT 1";
-        let json: Option<String> = self.0.query_row(query, [], |row| row.get(0)).optional()?;
+        let json: Option<String> = db.query_row(query, [], |row| row.get(0)).optional()?;
         Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
     }
 }

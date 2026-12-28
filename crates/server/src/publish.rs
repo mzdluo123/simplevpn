@@ -14,14 +14,16 @@ use crate::{Result, config::KeyPair};
 
 /// Reads `client.json`. Unknown fields are rejected here because clients would silently ignore a
 /// typing error.
-pub fn read(path: &Path) -> Result<ClientConfig> {
+pub fn read(path: &Path, ipv6: bool) -> Result<ClientConfig> {
     let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    parse(&text).map_err(|err| format!("{}: {err}", path.display()).into())
+    parse(&text, ipv6).map_err(|err| format!("{}: {err}", path.display()).into())
 }
 
-fn parse(text: &str) -> Result<ClientConfig> {
+fn parse(text: &str, ipv6: bool) -> Result<ClientConfig> {
     let value: serde_json::Value = serde_json::from_str(text)?;
-    let config: ClientConfig = serde_json::from_value(value.clone())?;
+    let mut config: ClientConfig = serde::Deserialize::deserialize(&value)?;
+    // Accept the legacy field, but only server.toml controls the tunnel's capabilities.
+    config.ipv6 = ipv6;
     let known = serde_json::to_value(&config)?;
     if let Some(field) = unknown_field(&value, &known) {
         return Err(format!("unknown field {field:?}").into());
@@ -93,12 +95,18 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_comes_from_the_server_even_with_legacy_client_files() {
+        assert!(parse(&json("a.example.com", ""), true).unwrap().ipv6);
+        assert!(parse(&json("a.example.com", r#","ipv6":false"#), true).unwrap().ipv6);
+        assert!(!parse(&json("a.example.com", r#","ipv6":true"#), false).unwrap().ipv6);
+    }
+
+    #[test]
     fn rejects_header_injection_and_typing_errors() {
-        assert!(parse(&json("a.example.com", "")).is_ok());
-        assert!(parse(&json("a.example.com\r\nX-Evil: 1", "")).is_err());
-        assert!(parse(&json("a.example.com\n", "")).is_err());
-        assert!(parse(&json("a.example.com", r#","window_kb":{"initial":2048,"max":1024}"#)).is_err());
-        let err = parse(&json("a.example.com", r#","keep_port":[1]"#)).unwrap_err().to_string();
+        assert!(parse(&json("a.example.com\r\nX-Evil: 1", ""), false).is_err());
+        assert!(parse(&json("a.example.com\n", ""), false).is_err());
+        assert!(parse(&json("a.example.com", r#","window_kb":{"initial":2048,"max":1024}"#), false).is_err());
+        let err = parse(&json("a.example.com", r#","keep_port":[1]"#), false).unwrap_err().to_string();
         assert!(err.contains("keep_port"), "{err}");
     }
 }

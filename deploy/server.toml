@@ -1,5 +1,5 @@
 # /etc/tunnel/server.toml
-listen = "0.0.0.0:9443"
+listen = "[::]:9443"                        # dual stack; use 0.0.0.0:9443 for IPv4 only
 path = "/tunnel"
 private_key_file = "/etc/tunnel/server.key"
 # Keys that stay valid while devices move to a new one:
@@ -11,6 +11,6 @@ ping_seconds = { wifi = 40, cellular = 40 } # until a device reported a measurem
 # Networks left out use the congestion control of the system.
 # brutal_mbps = { wifi = 200, cellular = 50 }
 resolver = "127.0.0.1:53"
-ipv6 = false                                # false: AAAA queries are answered "no record"
+ipv6 = false                                # IPv6 exit and AAAA answers; independent of listen
 # Internal ranges clients may reach; everything not public is denied by default.
 # allow_networks = ["10.1.0.0/16"]

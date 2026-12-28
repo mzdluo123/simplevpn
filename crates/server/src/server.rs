@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
@@ -80,13 +81,23 @@ enum Peer {
     Enrolling([u8; 32]),
 }
 
+fn bind_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+    if addr.ip() == Ipv6Addr::UNSPECIFIED {
+        socket2::SockRef::from(&socket).set_only_v6(false)?;
+    }
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(4096)
+}
+
 impl Server {
     pub fn new(config: ServerConfig) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            registry: Registry::open(&config.database)?,
             auth: Authenticator::default(),
             keys: config.keys()?,
             access: AccessPolicy::new(config.ipv6, config.allowed_ranges()?)?,
+            registry: Registry::open(&config.database, config.ipv6)?,
             replays: ReplayGuard::new(),
             resumable: SessionStore::default(),
             enrolling: Arc::new(Semaphore::new(MAX_ENROLLING)),
@@ -102,10 +113,17 @@ impl Server {
 
     pub fn listen(&self) -> io::Result<TcpListener> {
         let addr = self.config.listen;
-        let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
-        socket.set_reuseaddr(true)?;
-        socket.bind(addr)?;
-        socket.listen(4096)
+        bind_listener(addr).or_else(|err| {
+            // Never widen an explicit bind or mask a port conflict.
+            if addr.ip() == Ipv6Addr::UNSPECIFIED
+                && matches!(err.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::EADDRNOTAVAIL))
+            {
+                log::warn!("IPv6 unavailable ({err}), listening on IPv4 only");
+                bind_listener((Ipv4Addr::UNSPECIFIED, addr.port()).into())
+            } else {
+                Err(err)
+            }
+        })
     }
 
     /// Runs until `shutdown` of the registry is cancelled.

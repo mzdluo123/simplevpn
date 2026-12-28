@@ -8,7 +8,6 @@
       "server_public_key": "output of: tunnel-server keygen"
     }
   ],
-  "ipv6": false,
   "block_quic": true,
   "keep_ports": [5223, 5228, 5229, 5230],
   "window_kb": { "initial": 256, "max": 1024 },

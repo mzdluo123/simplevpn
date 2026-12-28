@@ -127,7 +127,7 @@ class Middlebox:
         self.accepted = self.opened = 0
         self.blocked = False
         self.delay = 0  # seconds added in each direction after the TCP handshake
-        Loop("mbox", self.main)
+        self.loop = Loop("mbox", self.main)
 
     async def main(self):
         for port in (80, 81):
@@ -142,7 +142,8 @@ class Middlebox:
                 return writer.close()
             self.hosts.append(re.search(rb"\r\nHost: ([^\r]*)", head)[1].decode())
             self.requests.append(head)
-            up_reader, up_writer = await asyncio.open_connection("10.0.1.2", 9443)
+            upstream = "fd02::2" if writer.get_extra_info("socket").family == socket.AF_INET6 else "10.0.1.2"
+            up_reader, up_writer = await asyncio.open_connection(upstream, 9443)
         except (OSError, asyncio.IncompleteReadError):
             return writer.close()
         await asyncio.sleep(self.delay)
@@ -261,6 +262,8 @@ class Resolver:
                 name, qtype, end = parse_question(query)
                 self.queries.append((name, qtype))
                 rdata = socket.inet_aton(INET) if qtype == 1 else b"\xff" + b"t" * 255
+                if qtype == 28:
+                    rdata = socket.inet_pton(socket.AF_INET6, "2600::2")
                 count = 8 if name.startswith("big") else 1
                 answer = query[:2] + b"\x81\x80" + struct.pack("!4H", 1, count, 0, 0) + query[12:end]
                 answer += (b"\xc0\x0c" + struct.pack("!2HIH", qtype, 1, 77, len(rdata)) + rdata) * count
@@ -270,8 +273,8 @@ class Resolver:
 class PublicDns:
     """DNS over UDP outside of the tunnel; every name has the same address."""
 
-    def __init__(self, address):
-        self.address, self.queries = address, []
+    def __init__(self, address, listen="10.0.0.1"):
+        self.address, self.queries, self.listen = address, [], listen
         Loop("mbox", self.main)
 
     async def main(self):
@@ -286,11 +289,15 @@ class PublicDns:
                 names.queries.append((name, qtype))
                 if names.address is None:
                     return
-                answer = query[:2] + b"\x81\x80" + struct.pack("!4H", 1, 1, 0, 0) + query[12:end]
-                answer += b"\xc0\x0c" + struct.pack("!2HIH", 1, 1, 77, 4) + socket.inet_aton(names.address)
+                v6 = ":" in names.address
+                count = int(qtype == (28 if v6 else 1))
+                answer = query[:2] + b"\x81\x80" + struct.pack("!4H", 1, count, 0, 0) + query[12:end]
+                if count:
+                    data = socket.inet_pton(socket.AF_INET6 if v6 else socket.AF_INET, names.address)
+                    answer += b"\xc0\x0c" + struct.pack("!2HIH", qtype, 1, 77, len(data)) + data
                 self.transport.sendto(answer, addr)
 
-        await asyncio.get_running_loop().create_datagram_endpoint(Udp, local_addr=("10.0.0.1", 53))
+        await asyncio.get_running_loop().create_datagram_endpoint(Udp, local_addr=(self.listen, 53))
 
 
 def parse_question(msg):
@@ -853,7 +860,8 @@ def test_server_is_found_again_when_its_domain_moves(w):
     options = ["--nameserver", "10.0.0.1:53"]
     w.stop_client()
     w.login(options=options)
-    assert names.queries == [("vpn.example.com", 1)], names.queries
+    lookup = [("vpn.example.com", 1), ("vpn.example.com", 28)]
+    assert sorted(names.queries) == lookup, names.queries
 
     # Without the published IP address, which would help out.
     profile = w.profile()
@@ -864,13 +872,13 @@ def test_server_is_found_again_when_its_domain_moves(w):
     w.start_client(options=options)
     for _ in range(5):
         echo_works()
-    assert len(names.queries) == 1, "connections share one lookup"
+    assert sorted(names.queries) == lookup, "connections share one lookup"
 
     # The known address still works while the DNS server does not answer.
     names.address = None
     w.tell("network cellular")
     echo_works(timeout=10)
-    assert len(names.queries) > 1
+    assert len(names.queries) > len(lookup)
 
     names.address = "10.0.0.1"
     ip("mbox", "addr", "del", f"{MOVED_FROM}/32", "dev", "tocli")
@@ -985,6 +993,34 @@ def test_no_descriptors_or_memory_leak(w):
         assert fds_after <= fds_before + 5 and rss_after < rss_before * 1.3 + 4096
 
 
+def test_ipv6_only_uplink(w):
+    w.stop_client()
+    for ns, dev, address in (
+        ("cli", "tombox", "fd01::2"), ("mbox", "tocli", "fd01::1"),
+        ("mbox", "tosrv", "fd02::1"), ("srv", "tombox", "fd02::2"),
+    ):
+        ip(ns, "-6", "addr", "add", f"{address}/64", "dev", dev, "nodad")
+    ip("cli", "addr", "del", "10.0.0.2/24", "dev", "tombox")
+    ip("srv", "-6", "route", "add", "fd01::/64", "via", "fd02::1")
+    w.server.terminate()
+    w.server.wait()
+    w.config.write_text(w.config.read_text().replace("10.0.1.2:9443", "[::]:9443"))
+    w.start_server()  # The readiness probe still connects over IPv4.
+    listener = asyncio.start_server(w.mbox.handle, "fd01::1", 80)
+    asyncio.run_coroutine_threadsafe(listener, w.mbox.loop.loop).result(5)
+    names = PublicDns("fd01::1", listen="fd01::1")
+    options = ["--nameserver", "[fd01::1]:53"]
+    endpoint = dict(w.profile()["config"]["endpoints"][0], address="fd01::1")
+    w.publish([], endpoints=[endpoint], ipv6=True)
+    assert not json.loads(w.admin("config", "show"))["ipv6"]
+    w.bootstrap = w.admin("bootstrap", "--address", "vpn.example.com").split()[0]
+    w.login(options=options)
+    w.start_client(options=options)
+    echo_works()
+    assert ("vpn.example.com", 28) in names.queries
+    test_ipv6_is_refused_before_connecting(w)
+
+
 def test_ipv6_through_the_tunnel(w):
     ip("srv", "-6", "addr", "add", "2600::1/64", "dev", "toinet", "nodad")
     ip("inet", "-6", "addr", "add", "2600::2/64", "dev", "tosrv", "nodad")
@@ -992,7 +1028,15 @@ def test_ipv6_through_the_tunnel(w):
     w.server.terminate()
     w.server.wait()
     w.start_server()
-    w.adopt(["eight.example.com"], ipv6=True)
+    w.adopt(["eight.example.com"])
+    w.stop_client()
+    names = PublicDns("10.0.0.1")
+    w.start_client(options=["--nameserver", "10.0.0.1:53"])
+    with client_socket(socket.SOCK_DGRAM) as sock:
+        sock.sendto(dns_query(7, "private.example.com", 28), ("198.18.0.2", 53))
+        assert sock.recv(4096).endswith(socket.inet_pton(socket.AF_INET6, "2600::2"))
+    assert ("private.example.com", 28) in w.resolver.queries
+    assert not names.queries, names.queries
 
     class Udp(asyncio.DatagramProtocol):
         def connection_made(self, transport):

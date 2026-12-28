@@ -23,18 +23,20 @@ struct View {
 
 pub struct Registry {
     db: Mutex<Database>,
+    ipv6: bool,
     view: RwLock<View>,
     shutdown: CancellationToken,
 }
 
 impl Registry {
-    pub fn open(database: &Path) -> Result<Self> {
+    pub fn open(database: &Path, ipv6: bool) -> Result<Self> {
         let registry = Self {
             db: Mutex::new(Database::open(database)?),
+            ipv6,
             view: RwLock::default(),
             shutdown: CancellationToken::new(),
         };
-        registry.reload()?;
+        registry.load(true)?;
         Ok(registry)
     }
 
@@ -44,12 +46,22 @@ impl Registry {
 
     /// Adopts changes made in the database and disconnects devices that are gone.
     pub fn reload(&self) -> Result<()> {
-        let (stored, config) = {
-            let db = self.db();
-            (db.all_devices()?, db.current_config()?)
-        };
+        self.load(false)
+    }
+
+    fn load(&self, startup: bool) -> Result<()> {
+        let mut db = self.db();
+        let stored = db.all_devices()?;
+        let config = if startup { db.startup_config(self.ipv6)? } else { db.current_config()? };
         let mut view = self.view.write().unwrap();
-        view.config = config.map(Arc::new);
+        drop(db);
+        // A publish after editing server.toml can precede the restart. Keep serving the
+        // previous version until the matching access policy and DNS settings are active.
+        if config.as_ref().is_some_and(|config| config.ipv6 != self.ipv6) {
+            log::warn!("published IPv6 setting changed; restart the server to apply the new configuration");
+        } else {
+            view.config = config.map(Arc::new);
+        }
         let keys: HashSet<_> = stored.iter().map(|device| device.public_key).collect();
         view.devices.retain(|key, device| {
             let keep = keys.contains(key);
@@ -138,6 +150,32 @@ impl Default for ReplayGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_reissues_only_when_the_published_capability_changes() {
+        let mut db = Database::open(Path::new(":memory:")).unwrap();
+        assert!(db.startup_config(true).unwrap().is_none());
+        let mut expected = ClientConfig { block_quic: false, preconnect: 7, ..ClientConfig::default() };
+        assert_eq!(db.publish(expected.clone()).unwrap(), 1);
+        for (ipv6, version) in [(false, 1), (true, 2), (true, 2), (false, 3)] {
+            expected.ipv6 = ipv6;
+            expected.version = version;
+            assert_eq!(db.startup_config(ipv6).unwrap().unwrap(), expected);
+            assert_eq!(db.current_config().unwrap().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn reload_does_not_advertise_a_pending_server_change() {
+        let registry = Registry::open(Path::new(":memory:"), false).unwrap();
+        registry.db().publish(ClientConfig::default()).unwrap();
+        registry.reload().unwrap();
+        registry.db().publish(ClientConfig { ipv6: true, ..ClientConfig::default() }).unwrap();
+        registry.reload().unwrap();
+        assert_eq!(registry.config_version(), 1);
+        assert!(!registry.config().unwrap().ipv6);
+        assert_eq!(registry.db().current_config().unwrap().unwrap().version, 2);
+    }
 
     #[test]
     fn a_message_is_accepted_once_for_as_long_as_it_is_valid() {
