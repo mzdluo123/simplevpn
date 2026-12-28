@@ -27,7 +27,9 @@ for module in tun veth sch_netem; do
     xz -dc "$(find "$kernel/usr/lib/modules" -name "$module.ko.xz")" > "$root/$module.ko"
 done
 (cd "$root" && find . ! -path ./image -print0 | cpio --quiet -o -0 -H newc) > "$root/image"
-timeout "${TIMEOUT:-240}" qemu-system-x86_64 -accel tcg -cpu max -m 768 -nodefaults -no-reboot \
+limit=240
+if [[ ${1:-} == standby ]]; then limit=4200; fi
+timeout "${TIMEOUT:-$limit}" qemu-system-x86_64 -accel tcg -cpu max -m 768 -nodefaults -no-reboot \
     -display none -serial stdio -nic none -kernel "$kernel"/boot/vmlinuz-* -initrd "$root/image" \
     -append 'console=ttyS0 quiet panic=1' | tr -d '\r' | tee "$root/console" >&2
 grep '^POWER ' "$root/console" | cut -d' ' -f2-

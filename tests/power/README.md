@@ -43,6 +43,9 @@ tests/power/report.py --radio wifi-ac-rog target/power/{wifi,wifi10}.json
 | 场景 | 每个周期的操作 |
 |---|---|
 | `idle` | 只保持推送连接，不发应用数据 |
+| `standby` | 纯待机，默认 3600 秒，不建应用连接、没有推送保活，窗口后验证隧道 |
+| `dns` | 不缓存的不同主机名，每次发 UDP A 查询，校验事务 ID、问题、应答和地址 |
+| `background` | 多个独立普通 TCP 流，熄屏后错峰发送 8 字节的应用编号和时间偏移并校验回显 |
 | `push` | 目标主动下发 4 字节序号，多连接轮转，应用只读不回传 |
 | `gcm` | 单连接下行，复用 GCM 对照实验的消息长度和周期，不运行 GCM 服务 |
 | `chat` | 客户端在推送连接上发序号并校验回显 |
@@ -50,7 +53,18 @@ tests/power/report.py --radio wifi-ac-rog target/power/{wifi,wifi10}.json
 | `media` | 熄屏，新建连接下载 64 KiB 分段并验证长度 |
 | `udp` | 用新 UDP 端口发一条报文并校验回显 |
 
-除 `browse` 外模拟熄屏。所有场景都保留 `--connections` 条到 5228 端口的连接（默认 1）。这是合成网络行为，不运行 Android、iOS、真实推送服务或媒体解码器。
+除 `browse` 外模拟熄屏。除以下三个场景外，所有场景都保留 `--connections` 条到 5228 端口的连接（默认 1）。这是合成网络行为，不运行 Android、iOS、真实推送服务或媒体解码器。
+
+```bash
+tests/power/qemu.sh standby --link wifi > target/power/standby.json
+tests/power/qemu.sh dns --link lte-becker > target/power/dns.json
+tests/power/qemu.sh background --connections 4 --link sa-edge > target/power/background.json
+tests/power/report.py target/power/{standby,dns,background}.json
+```
+
+- `standby` 只在窗口起止读取 CLI CPU 时间，不在窗口中轮询。隧道连接但没有应用流，`--connections` 只能为 0，不能指定 `--period`。宿主超时默认放宽为 4200 秒；例如整夜待机可用 `TIMEOUT=30000 tests/power/qemu.sh standby --duration 28800`。没有采样前帧时 `prior_s` 为 `null`，不推算登录残留的射频尾部。零帧不等于整机零耗电。
+- `dns` 默认没有推送连接，可用 `--connections` 叠加。默认 45 秒一次，窗口为两个周期加 10 秒，便于观察查询后约 30 秒的 DNS 空闲关闭及下次重建。可缩短周期测复用。隧道内使用虚拟 DNS 和服务端 TCP 解析器；`--direct` 直接查询中间盒上的 UDP 解析器，两者返回同一个实验地址。
+- `background` 的 `--connections` 是应用流数量（默认 3，范围 2～32），使用端口 7 而非豁免小包等待的推送端口。每轮在 600 ms 内均匀错开发送，独立等待回显。`app_sends` 为 `[相对秒数, 从零开始的应用编号]`，与 `latency_ms` 一一对应。周期至少比保活间隔短 2 秒，窗口剩余不足 2 秒不启动新一轮。短周期可测连续流量，长周期可测熄屏批处理。
 
 - `gcm` 默认 `--size 512 --period 60 --duration 135`。长度可选 1、512、1024 字节，周期可选 60、480、720 秒，未指定时长时取两个周期加 15 秒。长周期需设置 `TIMEOUT`，例如 `TIMEOUT=1800 tests/power/qemu.sh gcm --period 720`。
 - 其他负载默认 `--duration 39 --period 8`。都是客户机真实秒数，第一个事件在一个周期后，窗口右端点不发送；TCP 定时器不加速。
