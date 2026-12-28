@@ -9,7 +9,7 @@ import '../errors.dart';
 import '../tunnel_controller.dart';
 import 'bootstrap_page.dart';
 
-/// Bootstrap link shipped with the installer; empty if users have to scan one.
+/// Bootstrap link shipped with the installer; empty if users have to import one.
 const _bundledBootstrap = 'assets/bootstrap.txt';
 
 class LoginPage extends StatefulWidget {
@@ -25,13 +25,30 @@ class _LoginPageState extends State<LoginPage> {
   final _username = TextEditingController();
   final _password = TextEditingController();
   bool _busy = false;
+  bool _needsBootstrap = false;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_checkBootstrap());
+  }
 
   @override
   void dispose() {
     _username.dispose();
     _password.dispose();
     super.dispose();
+  }
+
+  Future<void> _checkBootstrap() async {
+    try {
+      await _importBundled();
+      final missing = !await widget.controller.host.hasBootstrap();
+      if (mounted) setState(() => _needsBootstrap = missing);
+    } on PlatformException {
+      // Signing in runs into the same error and explains it.
+    }
   }
 
   Future<void> _importBundled() async {
@@ -117,7 +134,10 @@ class _LoginPageState extends State<LoginPage> {
       MaterialPageRoute(builder: (_) => BootstrapPage(host: widget.controller.host)),
     );
     if (imported == true && mounted) {
-      setState(() => _error = null);
+      setState(() {
+        _needsBootstrap = false;
+        _error = null;
+      });
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('引导配置已导入。')));
     }
   }
@@ -125,6 +145,13 @@ class _LoginPageState extends State<LoginPage> {
   @override
   Widget build(BuildContext context) {
     final error = _error;
+    final bootstrapTile = ListTile(
+      leading: const Icon(Icons.qr_code_scanner),
+      title: const Text('导入引导配置'),
+      subtitle: Text(_needsBootstrap ? '首次登录前，扫描管理员提供的二维码或输入链接' : '更换服务器时，扫描管理员提供的二维码或输入链接'),
+      enabled: !_busy,
+      onTap: () => unawaited(_openBootstrap()),
+    );
     return Scaffold(
       body: SafeArea(
         child: Center(
@@ -137,6 +164,10 @@ class _LoginPageState extends State<LoginPage> {
                 children: [
                   Text('登录', style: Theme.of(context).textTheme.headlineMedium),
                   const SizedBox(height: 24),
+                  if (_needsBootstrap) ...[
+                    Card.outlined(margin: EdgeInsets.zero, clipBehavior: Clip.antiAlias, child: bootstrapTile),
+                    const SizedBox(height: 16),
+                  ],
                   TextField(
                     controller: _username,
                     enabled: !_busy,
@@ -168,13 +199,7 @@ class _LoginPageState extends State<LoginPage> {
                     title: const Text('高级'),
                     shape: const Border(),
                     children: [
-                      ListTile(
-                        leading: const Icon(Icons.qr_code_scanner),
-                        title: const Text('导入引导配置'),
-                        subtitle: const Text('更换服务器时，扫描管理员提供的二维码或粘贴链接'),
-                        enabled: !_busy,
-                        onTap: () => unawaited(_openBootstrap()),
-                      ),
+                      if (!_needsBootstrap) bootstrapTile,
                       ListTile(
                         leading: const Icon(Icons.copy),
                         title: const Text('导出日志'),

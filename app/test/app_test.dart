@@ -12,6 +12,7 @@ class FakeHost extends TunnelHost {
   int statusCalls = 0;
   final logins = <(String, String, String?)>[];
   PlatformException? loginError;
+  String? bootstrap = 'built in';
 
   @override
   Future<TunnelStatus> status() async {
@@ -20,7 +21,13 @@ class FakeHost extends TunnelHost {
   }
 
   @override
-  Future<bool> hasBootstrap() async => true;
+  Future<bool> hasBootstrap() async => bootstrap != null;
+
+  @override
+  Future<void> importBootstrap(String uri) async {
+    if (!uri.startsWith('simplevpn://')) throw PlatformException(code: 'bad_bootstrap');
+    bootstrap = uri;
+  }
 
   @override
   Future<String> deviceName() async => 'phone';
@@ -33,8 +40,14 @@ class FakeHost extends TunnelHost {
   }
 }
 
-Future<(FakeHost, TunnelController)> start(WidgetTester tester, {TunnelState state = TunnelState.signedOut}) async {
-  final host = FakeHost()..state = state;
+Future<(FakeHost, TunnelController)> start(
+  WidgetTester tester, {
+  TunnelState state = TunnelState.signedOut,
+  String? bootstrap = 'built in',
+}) async {
+  final host = FakeHost()
+    ..state = state
+    ..bootstrap = bootstrap;
   final controller = TunnelController(host);
   addTearDown(controller.dispose);
   await tester.pumpWidget(TunnelApp(controller: controller));
@@ -58,6 +71,26 @@ void main() {
     expect(tester.widget<TextField>(find.byType(TextField).last).controller!.text, isEmpty);
     expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, 'alice');
   });
+
+  // Windows has no scanner, whose plugin does not exist in tests.
+  testWidgets('without a configuration the user is asked for one and can type the link', (tester) async {
+    final (host, _) = await start(tester, bootstrap: null);
+    await tester.tap(find.text('导入引导配置'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField), 'not a link');
+    await tester.tap(find.widgetWithText(FilledButton, '导入'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('引导配置缺失或无效'), findsOneWidget);
+    expect(host.bootstrap, isNull);
+
+    await tester.enterText(find.byType(TextField), ' simplevpn://bootstrap?d=ab--\ncd_ ');
+    await tester.tap(find.widgetWithText(FilledButton, '导入'));
+    await tester.pumpAndSettle();
+    expect(host.bootstrap, 'simplevpn://bootstrap?d=ab--cd_');
+    expect(find.widgetWithText(FilledButton, '登录'), findsOneWidget);
+    expect(find.text('导入引导配置').hitTestable(), findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets('at the device limit the user picks a device to replace', (tester) async {
     final (host, _) = await start(tester);

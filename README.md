@@ -42,7 +42,7 @@ flowchart LR
 | 核心、服务器 | 单元测试和端到端测试；在 Debian 12 容器中安装和运行 | 真实的中间盒和运营商网络 |
 | Android | 模拟器：登录、上网、换网、关闭界面后继续运行、吊销、退出登录 | 真机耗电、Doze 下的推送、“屏蔽未使用 VPN 的连接” |
 | Windows | 编译、单元测试、界面与服务的通信、安装脚本编译 | Wintun、路由、WFP 规则、睡眠唤醒、实际安装 |
-| iOS、macOS | Swift 语法、用 API 替身做的类型检查、Xcode 工程结构 | Xcode 编译、签名、在设备上运行 |
+| iOS、macOS | Xcode 编译（未签名）、应用启动；在 macOS 和 iOS 模拟器上，核心与真实服务器的通信 | 签名、网络扩展、路由、在设备上运行 |
 
 ## 部署服务器
 
@@ -117,7 +117,7 @@ TUNNEL_BACKUP_RECIPIENT=age1…
 
 ## 构建客户端
 
-想让用户免去扫码，就在构建前把 `bootstrap` 输出的链接写入 `app/assets/bootstrap.txt`。文件为空时，用户在登录页的“高级”里扫码或粘贴链接。
+想让用户免去扫码，就在构建前把 `bootstrap` 输出的链接写入 `app/assets/bootstrap.txt`。文件为空时，登录页会先请用户扫码、输入或粘贴链接；以后更换服务器，在登录页的“高级”里重新导入。
 
 ### Android
 
