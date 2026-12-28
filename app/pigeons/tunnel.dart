@@ -59,10 +59,48 @@ class TunnelSettings {
   bool powerSaving;
 }
 
+class SavedServer {
+  SavedServer({required this.id, required this.name, this.username});
+
+  String id;
+  String name;
+
+  /// Null while this device is not signed in there.
+  String? username;
+}
+
+class ServerList {
+  ServerList({required this.servers, this.selected});
+
+  List<SavedServer> servers;
+
+  /// ID of the server that everything else refers to. Null only while there is none.
+  String? selected;
+}
+
 /// Implemented by the system layer. Failures arrive as `PlatformException` whose `code` is one
 /// of the core's error codes; for `device_limit`, `details` is a JSON array of the devices.
 @HostApi()
 abstract class TunnelHost {
+  @async
+  ServerList servers();
+
+  /// Saves the server of a bootstrap link or its JSON form and returns its ID, which is an old one
+  /// if the same configuration is already saved. Only the first server is selected as well.
+  @async
+  String addServer(String uri);
+
+  @async
+  void renameServer(String id, String name);
+
+  /// Moves a running tunnel to the server, or stops it if this device is not signed in there.
+  @async
+  void selectServer(String id);
+
+  /// Signs out there, if necessary, and forgets the server. Only the tunnel to this server stops.
+  @async
+  void removeServer(String id);
+
   /// Signs in. [replaceDevice] is the ID of a device to remove when the account is at its limit.
   @async
   void login(String username, String password, String deviceName, String? replaceDevice);
@@ -78,14 +116,6 @@ abstract class TunnelHost {
 
   @async
   TunnelStatus status();
-
-  /// Whether a bootstrap configuration was imported.
-  @async
-  bool hasBootstrap();
-
-  /// Imports a bootstrap link or its JSON form.
-  @async
-  void importBootstrap(String uri);
 
   /// Measures the idle timeout of the current network and reports it to the server.
   @async

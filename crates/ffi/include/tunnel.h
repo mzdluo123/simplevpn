@@ -69,9 +69,9 @@ char *tunnel_status(void);
 char *tunnel_login(const char *bootstrap, const char *username, const char *password,
                    const char *device, const TunnelCallbacks *callbacks);
 
-/* Removes this device on the server and stops the tunnel. Blocks for up to ten seconds. The
- * caller deletes the stored profile whatever the result. config as in tunnel_start; it is only
- * used while no tunnel is running. */
+/* Removes the device of config, which is as in tunnel_start, on its server. Stops the tunnel if it
+ * belongs to that device; a tunnel to another server keeps running. Blocks for up to ten seconds.
+ * The caller deletes the stored profile whatever the result. */
 int32_t tunnel_logout(const char *config, const TunnelCallbacks *callbacks);
 
 /* Measures how long idle connections survive and reports it to the server. Blocks for up to

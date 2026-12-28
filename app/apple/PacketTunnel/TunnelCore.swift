@@ -66,8 +66,8 @@ final class TunnelCore {
     return CoreReply.login(json)
   }
 
-  /// Asks the server to forget this device and stops the tunnel. Blocks for up to ten seconds.
-  /// The device signs out whatever the server says.
+  /// Asks the server of the profile to forget this device, and stops the tunnel if it leads there.
+  /// Blocks for up to ten seconds. The device signs out whatever the server says.
   static func logout(profile: String) {
     _ = tunnel_logout(config(profile), nil)
   }

@@ -78,11 +78,12 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   }
 
   Future<void> _logout() async {
+    final server = widget.controller.selectedServer;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('退出登录？'),
-        content: const Text('此设备的密钥和配置会被删除，再次使用需要输入密码。'),
+        title: Text(server == null ? '退出登录？' : '退出“${server.name}”？'),
+        content: const Text('此设备在这个服务器上的密钥和配置会被删除，再次使用需要输入密码。'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
           FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('退出登录')),

@@ -162,7 +162,7 @@ mod tests {
     use super::*;
     use crate::storage::{
         Storage,
-        tests::{TempDir, profile},
+        tests::{TempDir, profile, save_signed_in},
     };
 
     const PATIENCE: Duration = Duration::from_secs(20);
@@ -211,7 +211,7 @@ mod tests {
     struct Fixture {
         name: String,
         host: Arc<Host>,
-        _dir: TempDir,
+        dir: TempDir,
     }
 
     impl Fixture {
@@ -228,7 +228,7 @@ mod tests {
             let server = Server::bind(&name, &sddl).unwrap();
             assert!(Server::bind(&name, &sddl).is_err(), "the name can only be taken once");
             tokio::spawn(server.run(host.clone()));
-            Self { name, host, _dir: dir }
+            Self { name, host, dir }
         }
 
         async fn client(&self) -> Client {
@@ -250,17 +250,87 @@ mod tests {
 
         let login = json!({ "username": "a", "password": "b", "deviceName": "c", "replaceDevice": null });
         assert_eq!(client.call("login", login).await["error"]["code"], "bad_bootstrap");
-        assert_eq!(client.call("hasBootstrap", Value::Null).await["result"], false);
-        let bad = client.call("importBootstrap", json!({ "uri": "https://example.com" })).await;
+        assert_eq!(client.call("servers", Value::Null).await["result"], json!({ "selected": null, "servers": [] }));
+        let bad = client.call("addServer", json!({ "uri": "https://example.com" })).await;
         assert_eq!(bad["error"]["code"], "bad_bootstrap");
         let uri = profile(80).bootstrap.to_uri();
-        assert_eq!(client.call("importBootstrap", json!({ "uri": uri })).await["result"], Value::Null);
-        assert_eq!(client.call("hasBootstrap", Value::Null).await["result"], true);
+        let id = client.call("addServer", json!({ "uri": uri })).await["result"].clone();
+        let server = json!({ "id": id, "name": "a.example", "username": null });
+        let servers = client.call("servers", Value::Null).await["result"].clone();
+        assert_eq!(servers, json!({ "selected": id, "servers": [server] }));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn servers_are_independent_of_each_other() {
+        // Port 0 makes the attempts to tell the servers fail at once.
+        let mut other = profile(0);
+        other.username = "bob".into();
+        other.bootstrap.endpoints[0].port = 81;
+        let fixture = Fixture::new(|storage| save_signed_in(storage, &[profile(0), other.clone()]));
+        let mut client = fixture.client().await;
+        assert_eq!(client.call("status", Value::Null).await["result"]["username"], "alice");
+
+        // The same configuration again is not a new server.
+        let again = client.call("addServer", json!({ "uri": other.bootstrap.to_uri() })).await;
+        assert_eq!(again["result"], "s1");
+        let new = client.call("addServer", json!({ "uri": profile(82).bootstrap.to_uri() })).await["result"].clone();
+        client.call("renameServer", json!({ "id": new, "name": "home" })).await;
+
+        assert_eq!(client.call("selectServer", json!({ "id": "s1" })).await["result"], Value::Null);
+        assert_eq!(client.call("status", Value::Null).await["result"]["username"], "bob");
+        client.call("selectServer", json!({ "id": new })).await;
+        assert_eq!(client.call("status", Value::Null).await["result"]["state"], "signedOut");
+        assert_eq!(client.call("start", Value::Null).await["error"]["code"], "not_signed_in");
+
+        // Removing one that is not selected leaves the selection alone.
+        client.call("removeServer", json!({ "id": "s0" })).await;
+        let bob = json!({ "id": "s1", "name": "a.example", "username": "bob" });
+        let home = json!({ "id": new, "name": "home", "username": null });
+        let servers = client.call("servers", Value::Null).await["result"].clone();
+        assert_eq!(servers, json!({ "selected": new, "servers": [bob, home] }));
+        client.call("removeServer", json!({ "id": new })).await;
+        assert_eq!(client.call("status", Value::Null).await["result"]["username"], "bob");
+
+        // The list and the remaining key survive a restart, the removed one is gone.
+        let storage = Storage::new(fixture.dir.0.clone());
+        assert!(storage.profile("s0").unwrap().is_none());
+        assert_eq!(Host::new(storage).status().username.as_deref(), Some("bob"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_profile_does_not_affect_other_servers() {
+        let fixture = Fixture::new(|storage| save_signed_in(storage, &[profile(0), profile(0)]));
+        std::fs::write(fixture.dir.0.join("s0.dat"), "damaged").unwrap();
+        let host = Host::new(Storage::new(fixture.dir.0.clone()));
+        let servers = host.call("servers", None).await.unwrap();
+        assert_eq!(
+            (&servers["servers"][0]["username"], &servers["servers"][1]["username"]),
+            (&Value::Null, &"alice".into())
+        );
+        host.call("removeServer", Some(r#"{"id":"s0"}"#)).await.unwrap();
+        assert!(!fixture.dir.0.join("s0.dat").exists());
+        assert_eq!(host.status().username.as_deref(), Some("alice"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clients_cannot_name_files() {
+        let fixture = Fixture::new(|storage| save_signed_in(storage, &[profile(0)]));
+        let outside = fixture.dir.0.with_extension("dat");
+        std::fs::write(&outside, "precious").unwrap();
+        let id = format!("../{}", fixture.dir.0.file_name().unwrap().to_str().unwrap());
+        let mut client = fixture.client().await;
+        for method in ["selectServer", "removeServer", "renameServer"] {
+            let answer = client.call(method, json!({ "id": id, "name": "x" })).await;
+            assert_eq!(answer["error"]["code"], "internal", "{method}");
+        }
+        assert!(outside.exists());
+        std::fs::remove_file(outside).unwrap();
+        assert_eq!(client.call("status", Value::Null).await["result"]["username"], "alice");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn clients_share_one_state() {
-        let fixture = Fixture::new(|storage| storage.save_profile(&profile(1)).unwrap());
+        let fixture = Fixture::new(|storage| save_signed_in(storage, &[profile(1)]));
         let (mut first, mut second) = (fixture.client().await, fixture.client().await);
         let status = first.call("status", Value::Null).await;
         assert_eq!(
@@ -275,7 +345,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn sign_out_removes_the_key_without_the_server_and_tells_everyone() {
         // Port 0 makes the attempt to tell the server fail at once.
-        let fixture = Fixture::new(|storage| storage.save_profile(&profile(0)).unwrap());
+        let fixture = Fixture::new(|storage| save_signed_in(storage, &[profile(0)]));
         let (mut first, mut second) = (fixture.client().await, fixture.client().await);
         // Answers show that both clients are being served and will see the event.
         second.call("status", Value::Null).await;
@@ -287,8 +357,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn slow_sign_in_does_not_delay_other_calls() {
-        let fixture = Fixture::new(|storage| storage.save_bootstrap(&profile(1).bootstrap).unwrap());
+        let fixture = Fixture::new(|_| {});
         let mut client = fixture.client().await;
+        client.call("addServer", json!({ "uri": profile(1).bootstrap.to_uri() })).await;
         let slow = fixture.host.sign_in.lock().await;
         let login = json!({ "username": "a", "password": "b", "deviceName": "c" });
         client.send(json!({ "id": 1, "method": "login", "params": login })).await;

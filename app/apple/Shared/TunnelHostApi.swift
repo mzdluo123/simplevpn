@@ -56,12 +56,24 @@ final class TunnelHostApi: TunnelHost {
     run(completion) { try await $0.status() }
   }
 
-  func hasBootstrap(completion: @escaping (Result<Bool, Error>) -> Void) {
-    run(completion) { $0.hasBootstrap }
+  func servers(completion: @escaping (Result<ServerList, Error>) -> Void) {
+    run(completion) { try await $0.serverList() }
   }
 
-  func importBootstrap(uri: String, completion: @escaping (Result<Void, Error>) -> Void) {
-    run(completion) { try $0.importBootstrap(uri) }
+  func addServer(uri: String, completion: @escaping (Result<String, Error>) -> Void) {
+    run(completion) { try await $0.addServer(uri) }
+  }
+
+  func renameServer(id: String, name: String, completion: @escaping (Result<Void, Error>) -> Void) {
+    run(completion) { try await $0.renameServer(id, name: name) }
+  }
+
+  func selectServer(id: String, completion: @escaping (Result<Void, Error>) -> Void) {
+    run(completion) { try await $0.selectServer(id) }
+  }
+
+  func removeServer(id: String, completion: @escaping (Result<Void, Error>) -> Void) {
+    run(completion) { try await $0.removeServer(id) }
   }
 
   func runProbe(maxSeconds: Int64, completion: @escaping (Result<[ProbeResult], Error>) -> Void) {

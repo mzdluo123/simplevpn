@@ -1,6 +1,7 @@
 //! What the interface can ask of the service, independent of how requests arrive.
 
 use std::{
+    collections::HashMap,
     io,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -13,15 +14,14 @@ use tokio::{
     task::spawn_blocking,
 };
 use tunnel_core::{
-    DeviceInfo, Engine, EngineConfig, ErrorCode, LoginError, Platform, Profile, SocketHook, Status, TunnelState,
-    logbuf, login,
+    DeviceInfo, Engine, EngineConfig, ErrorCode, LoginError, Profile, SocketHook, Status, TunnelState, account, logbuf,
 };
 use tunnel_proto::Bootstrap;
 use zeroize::Zeroizing;
 
 use crate::{
     device::{self, Device},
-    storage::{Settings, Storage},
+    storage::{Server, Servers, Settings, Storage},
     tunnel::{APP_VERSION, Power, Tunnel},
     uplink::Uplink,
 };
@@ -72,8 +72,19 @@ struct LoginParams {
 }
 
 #[derive(Deserialize)]
-struct BootstrapParams {
+struct AddParams {
     uri: String,
+}
+
+#[derive(Deserialize)]
+struct RenameParams {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ServerParams {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -88,8 +99,9 @@ fn parse<T: DeserializeOwned>(params: Option<&str>) -> Result<T, CallError> {
 }
 
 struct State {
-    /// User of the stored profile.
-    username: Option<String>,
+    servers: Servers,
+    /// Users of the stored profiles by server ID.
+    usernames: HashMap<String, String>,
     settings: Settings,
     power: Power,
     tunnel: Option<Tunnel>,
@@ -98,7 +110,8 @@ struct State {
 pub struct Host {
     storage: Arc<Storage>,
     events: broadcast::Sender<Status>,
-    /// Held while the tunnel starts or stops and while the profile is replaced.
+    /// Held while the tunnel starts or stops and while servers or profiles change. A tunnel always
+    /// leads to the selected server.
     control: tokio::sync::Mutex<()>,
     /// Held during a sign-in, which can take long and must not delay anything else.
     pub(crate) sign_in: tokio::sync::Mutex<()>,
@@ -107,20 +120,24 @@ pub struct Host {
 
 impl Host {
     pub fn new(storage: Storage) -> Arc<Self> {
-        let username = storage.profile().unwrap_or_else(|err| {
-            log::error!("reading the profile: {err}");
-            None
+        let servers = storage.servers().unwrap_or_else(|err| {
+            log::error!("reading the servers: {err}");
+            Servers::default()
         });
+        let mut usernames = HashMap::new();
+        for server in &servers.all {
+            match storage.profile(&server.id) {
+                Ok(Some(profile)) => _ = usernames.insert(server.id.clone(), profile.username),
+                Ok(None) => {}
+                Err(err) => log::error!("reading a profile: {err}"),
+            }
+        }
         let settings = storage.settings().unwrap_or_else(|err| {
             log::error!("reading the settings: {err}");
             None
         });
-        let state = State {
-            username: username.map(|profile| profile.username),
-            settings: settings.unwrap_or_default(),
-            power: Power::default(),
-            tunnel: None,
-        };
+        let state =
+            State { servers, usernames, settings: settings.unwrap_or_default(), power: Power::default(), tunnel: None };
         Arc::new(Self {
             storage: Arc::new(storage),
             events: broadcast::channel(16).0,
@@ -143,14 +160,17 @@ impl Host {
         let state = self.state();
         match &state.tunnel {
             Some(tunnel) => tunnel.engine().status(),
-            None => Status {
-                state: if state.username.is_some() { TunnelState::Disconnected } else { TunnelState::SignedOut },
-                error_code: None,
-                username: state.username.clone(),
-                connected_at_ms: 0,
-                rx_bytes: 0,
-                tx_bytes: 0,
-            },
+            None => {
+                let username = state.username().cloned();
+                Status {
+                    state: if username.is_some() { TunnelState::Disconnected } else { TunnelState::SignedOut },
+                    error_code: None,
+                    username,
+                    connected_at_ms: 0,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                }
+            }
         }
     }
 
@@ -161,11 +181,11 @@ impl Host {
             "start" => self.start().await?,
             "stop" => self.stop().await,
             "status" => return Ok(json!(self.status())),
-            "hasBootstrap" => return Ok(json!(self.storage.bootstrap()?.is_some())),
-            "importBootstrap" => {
-                let BootstrapParams { uri } = parse(params)?;
-                self.storage.save_bootstrap(&Bootstrap::parse(&uri).map_err(|_| ErrorCode::BadBootstrap)?)?;
-            }
+            "servers" => return Ok(self.servers()),
+            "addServer" => return Ok(self.add_server(parse(params)?).await?.into()),
+            "renameServer" => self.rename_server(parse(params)?).await?,
+            "selectServer" => self.select_server(parse(params)?).await?,
+            "removeServer" => self.remove_server(parse(params)?).await?,
             "runProbe" => return self.probe(parse(params)?).await,
             "exportLogs" => return Ok(logbuf::export().into()),
             "settings" => return Ok(json!(self.state().settings)),
@@ -175,48 +195,169 @@ impl Host {
         Ok(Value::Null)
     }
 
+    /// Tells every interface that something changed, also if it is not the state itself.
+    fn announce(&self) {
+        // Fails only while no interface is connected.
+        let _ = self.events.send(self.status());
+    }
+
+    fn servers(&self) -> Value {
+        let state = self.state();
+        let servers = state.servers.all.iter();
+        let servers = servers.map(|s| json!({ "id": s.id, "name": s.name, "username": state.usernames.get(&s.id) }));
+        json!({ "selected": state.servers.selected, "servers": servers.collect::<Vec<_>>() })
+    }
+
+    /// Stores the changed list before anybody sees it. The caller holds `control`.
+    fn change_servers<T>(&self, change: impl FnOnce(&mut Servers) -> Result<T, ErrorCode>) -> Result<T, CallError> {
+        let mut servers = self.state().servers.clone();
+        let result = change(&mut servers)?;
+        self.storage.save_servers(&servers)?;
+        self.state().servers = servers;
+        Ok(result)
+    }
+
+    /// Returns the ID of the new server, or of the old one with the same configuration.
+    async fn add_server(&self, params: AddParams) -> Result<String, CallError> {
+        let bootstrap = Bootstrap::parse(&params.uri).map_err(|_| ErrorCode::BadBootstrap)?;
+        let _control = self.control.lock().await;
+        let id = self.change_servers(|servers| {
+            if let Some(server) = servers.all.iter().find(|server| server.bootstrap == bootstrap) {
+                return Ok(server.id.clone());
+            }
+            let id = getrandom::u64().map_err(|_| ErrorCode::Internal)?;
+            let server = Server::new(format!("{id:016x}"), bootstrap);
+            let id = server.id.clone();
+            servers.selected.get_or_insert_with(|| id.clone());
+            servers.all.push(server);
+            Ok(id)
+        })?;
+        self.announce();
+        Ok(id)
+    }
+
+    async fn rename_server(&self, params: RenameParams) -> Result<(), CallError> {
+        let _control = self.control.lock().await;
+        self.change_servers(|servers| {
+            servers.find(&params.id).ok_or(ErrorCode::Internal)?.name = params.name;
+            Ok(())
+        })?;
+        self.announce();
+        Ok(())
+    }
+
+    /// A running tunnel moves to the new server, or stops if nobody is signed in there.
+    async fn select_server(self: &Arc<Self>, params: ServerParams) -> Result<(), CallError> {
+        let _control = self.control.lock().await;
+        if self.state().servers.selected.as_ref() == Some(&params.id) {
+            return Ok(());
+        }
+        self.change_servers(|servers| {
+            servers.selected = Some(servers.find(&params.id).ok_or(ErrorCode::Internal)?.id.clone());
+            Ok(())
+        })?;
+        let was_running = self.engine().is_some();
+        self.stop_tunnel().await;
+        self.announce();
+        if was_running && self.state().username().is_some() { self.start_tunnel().await } else { Ok(()) }
+    }
+
+    /// If the server was selected, the first of the others takes its place.
+    async fn remove_server(&self, params: ServerParams) -> Result<(), CallError> {
+        let ServerParams { id } = params;
+        let control = self.control.lock().await;
+        self.state().servers.find(&id).ok_or(ErrorCode::Internal)?;
+        if self.state().servers.selected.as_ref() == Some(&id) {
+            self.sign_out(&id).await?;
+        }
+        // An unreadable profile must not keep the user from deleting it.
+        let profile = self.storage.profile(&id).ok().flatten();
+        self.storage.delete_profile(&id)?;
+        self.change_servers(|servers| {
+            servers.all.retain(|server| server.id != id);
+            if servers.selected.as_ref() == Some(&id) {
+                servers.selected = servers.all.first().map(|server| server.id.clone());
+            }
+            Ok(())
+        })?;
+        self.state().usernames.remove(&id);
+        self.announce();
+        log::info!("server removed");
+        drop(control);
+        // Takes a while and does not concern the tunnel, which leads to another server.
+        if let Some(profile) = profile {
+            self.remove_device(profile).await;
+        }
+        Ok(())
+    }
+
     async fn login(&self, params: LoginParams) -> Result<(), CallError> {
         let _sign_in = self.sign_in.lock().await;
-        let bootstrap = self.storage.bootstrap()?.ok_or(ErrorCode::BadBootstrap)?;
+        let Server { id, bootstrap, .. } = self.state().servers.selected().cloned().ok_or(ErrorCode::BadBootstrap)?;
         let device =
             DeviceInfo { name: params.device_name, platform: "windows".into(), replace: params.replace_device };
         let hook = direct_hook()?;
-        let profile = login(bootstrap, params.username, params.password, device, hook).await?;
+        let profile = account::login(bootstrap, params.username, params.password, device, hook).await?;
 
         let _control = self.control.lock().await;
-        self.stop_tunnel().await;
-        self.storage.save_profile(&profile)?;
-        self.state().username = Some(profile.username);
-        let _ = self.events.send(self.status());
+        // Somebody else may have removed or changed the server meanwhile.
+        let is_selected = {
+            let mut state = self.state();
+            state.servers.find(&id).ok_or(ErrorCode::Internal)?;
+            state.servers.selected.as_ref() == Some(&id)
+        };
+        if is_selected {
+            self.stop_tunnel().await;
+        }
+        self.storage.save_profile(&id, &profile)?;
+        self.state().usernames.insert(id, profile.username);
+        self.announce();
         log::info!("signed in");
         Ok(())
     }
 
-    /// Succeeds without the server as well: the user must be able to remove the key.
     async fn logout(&self) -> Result<(), CallError> {
         let _control = self.control.lock().await;
-        if let Err(code) = self.remove_device().await {
-            log::warn!("the server was not told about the sign-out: {code:?}");
+        let selected = self.state().servers.selected.clone();
+        if let Some(id) = selected {
+            self.sign_out(&id).await?;
+        }
+        Ok(())
+    }
+
+    /// Signs out of the selected server. Succeeds without the server as well: the user must be able
+    /// to remove the key. The caller holds `control`.
+    async fn sign_out(&self, id: &str) -> Result<(), CallError> {
+        if let Some(profile) = self.storage.profile(id).ok().flatten() {
+            self.remove_device(profile).await;
         }
         self.stop_tunnel().await;
-        self.storage.delete_profile()?;
-        self.state().username = None;
-        let _ = self.events.send(self.status());
+        self.storage.delete_profile(id)?;
+        self.state().usernames.remove(id);
+        self.announce();
         log::info!("signed out");
         Ok(())
     }
 
-    async fn remove_device(&self) -> Result<(), ErrorCode> {
-        if let Some(engine) = self.engine() {
-            return engine.logout().await;
+    /// Tells the server of the profile to forget this device, if it can be reached.
+    async fn remove_device(&self, profile: Profile) {
+        let result = match self.engine() {
+            Some(engine) if engine.profile().is_same_device(&profile) => engine.logout().await,
+            _ => match direct_hook() {
+                Ok(hook) => {
+                    let app_version = APP_VERSION.into();
+                    tunnel_core::logout(
+                        EngineConfig { profile, app_version, mtu: device::MTU, low_memory: false },
+                        hook,
+                    )
+                    .await
+                }
+                Err(code) => Err(code),
+            },
+        };
+        if let Err(code) = result {
+            log::warn!("the server was not told about the sign-out: {code:?}");
         }
-        let profile = self.storage.profile().ok().flatten().ok_or(ErrorCode::NotSignedIn)?;
-        let hook = direct_hook()?;
-        let config = EngineConfig { profile, app_version: APP_VERSION.into(), mtu: device::MTU, low_memory: false };
-        let engine = Engine::start(config, Arc::new(Unattended), hook, Arc::new(|_| {}))?;
-        let result = engine.logout().await;
-        engine.stop();
-        result
     }
 
     fn engine(&self) -> Option<Arc<Engine>> {
@@ -225,17 +366,24 @@ impl Host {
 
     async fn start(self: &Arc<Self>) -> Result<(), CallError> {
         let _control = self.control.lock().await;
+        self.start_tunnel().await
+    }
+
+    /// The caller holds `control`.
+    async fn start_tunnel(self: &Arc<Self>) -> Result<(), CallError> {
         if self.engine().is_some_and(|engine| engine.status().state != TunnelState::Failed) {
             return Ok(());
         }
         self.stop_tunnel().await;
-        let profile = self.storage.profile()?.ok_or(ErrorCode::NotSignedIn)?;
+        let server = self.state().servers.selected.clone().ok_or(ErrorCode::NotSignedIn)?;
+        let profile = self.storage.profile(&server)?.ok_or(ErrorCode::NotSignedIn)?;
         let device = spawn_blocking(Device::open).await.map_err(io::Error::from)??;
         let (lost_tx, lost_rx) = oneshot::channel();
         let engine = {
             // Held so that nobody sees the engine's first event before the tunnel is in place.
             let mut state = self.state();
-            let mut tunnel = Tunnel::start(profile, device, self.storage.clone(), self.events.clone(), lost_tx)?;
+            let mut tunnel =
+                Tunnel::start(server, profile, device, self.storage.clone(), self.events.clone(), lost_tx)?;
             tunnel.set_power(state.power, state.settings.power_saving);
             let engine = tunnel.engine().clone();
             state.tunnel = Some(tunnel);
@@ -297,7 +445,7 @@ impl Host {
     pub async fn connect_at_boot(self: Arc<Self>) {
         let wanted = {
             let state = self.state();
-            state.settings.start_on_boot && state.username.is_some()
+            state.settings.start_on_boot && state.username().is_some()
         };
         if !wanted {
             return;
@@ -312,6 +460,11 @@ impl Host {
 }
 
 impl State {
+    /// Who is signed in to the selected server.
+    fn username(&self) -> Option<&String> {
+        self.usernames.get(self.servers.selected.as_ref()?)
+    }
+
     fn apply_power(&mut self) {
         if let Some(tunnel) = &mut self.tunnel {
             tunnel.set_power(self.power, self.settings.power_saving);
@@ -327,13 +480,4 @@ fn direct_hook() -> Result<SocketHook, ErrorCode> {
     })?;
     uplink.network().ok_or(ErrorCode::NoNetwork)?;
     Ok(Arc::new(move |socket, addr| uplink.bind(socket, addr)))
-}
-
-/// For the engine that only signs out.
-struct Unattended;
-
-impl Platform for Unattended {
-    fn on_status(&self, _: Status) {}
-
-    fn save_profile(&self, _: &Profile) {}
 }

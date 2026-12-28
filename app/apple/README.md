@@ -64,10 +64,12 @@ Debug builds load the extension only from `/Applications` as well.
 ## Behavior worth knowing
 
 - **Signing in** starts a VPN session that only talks to the server, without routes. The app fetches
-  the result from it and ends it, so the VPN is disconnected afterwards. The username in the VPN
-  configuration marks the device as signed in.
-- **The profile** with the private key never reaches the app. iOS keeps it in the keychain; on macOS
-  it is a file in the container of the extension that only root can read. `ProfileStore.swift`
+  the result from it and ends it, so the VPN is disconnected afterwards.
+- **Servers**: the app keeps the list and who is signed in where. All servers share one VPN
+  configuration, which carries the ID of the selected one, because the system also starts the provider
+  without the app. Removing another server while connected goes through the running provider.
+- **The profiles** with the private keys never reach the app. iOS keeps them in the keychain; on macOS
+  they are files in the container of the extension that only root can read. `ProfileStore.swift`
   explains why.
 - **Start on boot** is an on-demand rule. Disconnecting removes the rule until the next connect,
   because the system would otherwise reconnect at once.

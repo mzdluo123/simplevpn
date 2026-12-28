@@ -12,7 +12,9 @@ class FakeHost extends TunnelHost {
   int statusCalls = 0;
   final logins = <(String, String, String?)>[];
   PlatformException? loginError;
-  String? bootstrap = 'built in';
+  List<SavedServer> saved = [];
+  String? selected;
+  final calls = <String>[];
 
   @override
   Future<TunnelStatus> status() async {
@@ -21,12 +23,32 @@ class FakeHost extends TunnelHost {
   }
 
   @override
-  Future<bool> hasBootstrap() async => bootstrap != null;
+  Future<ServerList> servers() async => ServerList(servers: [...saved], selected: selected);
+
+  /// Uses the link as the ID.
+  @override
+  Future<String> addServer(String uri) async {
+    if (!uri.startsWith('simplevpn://')) throw PlatformException(code: 'bad_bootstrap');
+    if (!saved.any((server) => server.id == uri)) saved.add(SavedServer(id: uri, name: 'new.example.com'));
+    selected ??= uri;
+    return uri;
+  }
 
   @override
-  Future<void> importBootstrap(String uri) async {
-    if (!uri.startsWith('simplevpn://')) throw PlatformException(code: 'bad_bootstrap');
-    bootstrap = uri;
+  Future<void> renameServer(String id, String name) async =>
+      saved.singleWhere((server) => server.id == id).name = name;
+
+  @override
+  Future<void> selectServer(String id) async {
+    calls.add('select $id');
+    selected = id;
+    if (saved.singleWhere((server) => server.id == id).username == null) state = TunnelState.signedOut;
+  }
+
+  @override
+  Future<void> removeServer(String id) async {
+    calls.add('remove $id');
+    saved.removeWhere((server) => server.id == id);
   }
 
   @override
@@ -43,11 +65,13 @@ class FakeHost extends TunnelHost {
 Future<(FakeHost, TunnelController)> start(
   WidgetTester tester, {
   TunnelState state = TunnelState.signedOut,
-  String? bootstrap = 'built in',
+  List<SavedServer>? servers,
 }) async {
+  final saved = servers ?? [SavedServer(id: 'a', name: 'Office', username: 'alice')];
   final host = FakeHost()
     ..state = state
-    ..bootstrap = bootstrap;
+    ..saved = saved
+    ..selected = saved.firstOrNull?.id;
   final controller = TunnelController(host);
   addTearDown(controller.dispose);
   await tester.pumpWidget(TunnelApp(controller: controller));
@@ -74,7 +98,7 @@ void main() {
 
   // Windows has no scanner, whose plugin does not exist in tests.
   testWidgets('without a configuration the user is asked for one and can type the link', (tester) async {
-    final (host, _) = await start(tester, bootstrap: null);
+    final (host, _) = await start(tester, servers: []);
     await tester.tap(find.text('导入引导配置'));
     await tester.pumpAndSettle();
 
@@ -82,12 +106,12 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, '导入'));
     await tester.pumpAndSettle();
     expect(find.textContaining('引导配置缺失或无效'), findsOneWidget);
-    expect(host.bootstrap, isNull);
+    expect(host.saved, isEmpty);
 
     await tester.enterText(find.byType(TextField), ' simplevpn://bootstrap?d=ab--\ncd_ ');
     await tester.tap(find.widgetWithText(FilledButton, '导入'));
     await tester.pumpAndSettle();
-    expect(host.bootstrap, 'simplevpn://bootstrap?d=ab--cd_');
+    expect(host.selected, 'simplevpn://bootstrap?d=ab--cd_');
     expect(find.widgetWithText(FilledButton, '登录'), findsOneWidget);
     expect(find.text('导入引导配置').hitTestable(), findsNothing);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
@@ -105,6 +129,83 @@ void main() {
     await tester.pumpAndSettle();
     expect(host.logins, [('alice', 'secret', null), ('alice', 'secret', 'd1')]);
     expect(find.text('未连接'), findsOneWidget);
+  });
+
+  List<SavedServer> two({String? second = 'bob'}) => [
+    SavedServer(id: 'a', name: 'Office', username: 'alice'),
+    SavedServer(id: 'b', name: 'Home', username: second),
+  ];
+
+  testWidgets('a connected user can switch to another server', (tester) async {
+    final (host, _) = await start(tester, state: TunnelState.connected, servers: two());
+    await tester.tap(find.text('Office'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Home'));
+    await tester.pumpAndSettle();
+    expect(host.calls, ['select b']);
+    // Back on the home page, which shows the new server.
+    expect(find.text('已连接'), findsOneWidget);
+    expect(find.text('Home'), findsOneWidget);
+    expect(find.text('Office'), findsNothing);
+  });
+
+  testWidgets('switching to a server without a sign-in warns before it disconnects', (tester) async {
+    final (host, _) = await start(tester, state: TunnelState.connected, servers: two(second: null));
+    await tester.tap(find.text('Office'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Home'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(host.calls, isEmpty);
+
+    await tester.tap(find.text('Home'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '切换'));
+    await tester.pumpAndSettle();
+    expect(host.calls, ['select b']);
+    expect(find.widgetWithText(FilledButton, '登录'), findsOneWidget);
+    expect(find.text('Home'), findsOneWidget);
+  });
+
+  testWidgets('a new server gets a name and leads to the sign-in', (tester) async {
+    final (host, _) = await start(tester, state: TunnelState.disconnected);
+    await tester.tap(find.text('Office'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('添加服务器'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'simplevpn://bootstrap?d=x');
+    await tester.tap(find.widgetWithText(FilledButton, '导入'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), ' School ');
+    await tester.tap(find.widgetWithText(FilledButton, '保存'));
+    await tester.pumpAndSettle();
+    expect(host.saved.last.name, 'School');
+    expect(host.selected, 'simplevpn://bootstrap?d=x');
+    expect(find.widgetWithText(FilledButton, '登录'), findsOneWidget);
+    expect(find.text('School'), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('a server is removed only after a confirmation', (tester) async {
+    final (host, _) = await start(tester, state: TunnelState.connected, servers: two());
+    await tester.tap(find.text('Office'));
+    await tester.pumpAndSettle();
+
+    Future<void> remove(String answer) async {
+      await tester.tap(find.byWidgetPredicate((widget) => widget is PopupMenuButton).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('VPN 会断开'), findsNothing);
+      await tester.tap(find.text(answer).last);
+      await tester.pumpAndSettle();
+    }
+
+    await remove('取消');
+    expect(host.calls, isEmpty);
+    await remove('删除');
+    expect(host.calls, ['remove b']);
+    expect(find.text('Home'), findsNothing);
   });
 
   testWidgets('traffic is read only while the home page is visible in the foreground', (tester) async {

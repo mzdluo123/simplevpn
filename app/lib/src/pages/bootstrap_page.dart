@@ -8,7 +8,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import '../errors.dart';
 import '../tunnel_api.g.dart';
 
-/// Imports a bootstrap link by camera, keyboard or clipboard. Pops `true` after a successful import.
+/// Imports a bootstrap link by camera, keyboard or clipboard. Pops the ID of the server.
 class BootstrapPage extends StatefulWidget {
   const BootstrapPage({super.key, required this.host});
 
@@ -37,8 +37,8 @@ class _BootstrapPageState extends State<BootstrapPage> {
     if (_busy || text == null || text == _rejected) return;
     _busy = true;
     try {
-      await widget.host.importBootstrap(text);
-      if (mounted) Navigator.pop(context, true);
+      final id = await widget.host.addServer(text);
+      if (mounted) Navigator.pop(context, id);
     } catch (err) {
       _rejected = text;
       if (mounted) setState(() => _error = describeException(err));

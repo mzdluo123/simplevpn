@@ -106,6 +106,19 @@ class TunnelHostApi(private val activity: Activity, private val messenger: Binar
         )
     }
 
+    private fun parseServers(json: String): ServerList {
+        val list = JSONObject(json)
+        val servers = list.getJSONArray("servers")
+        fun JSONObject.text(key: String) = if (isNull(key)) null else getString(key)
+        return ServerList(
+            List(servers.length()) { index ->
+                val server = servers.getJSONObject(index)
+                SavedServer(server.getString("id"), server.getString("name"), server.text("username"))
+            },
+            list.text("selected"),
+        )
+    }
+
     private fun failure(error: JSONObject): FlutterError {
         val code = error.getString("code")
         val details =
@@ -171,10 +184,17 @@ class TunnelHostApi(private val activity: Activity, private val messenger: Binar
 
     override fun status(callback: (Result<TunnelStatus>) -> Unit) = call({ parseStatus(it.status()) }, callback)
 
-    override fun hasBootstrap(callback: (Result<Boolean>) -> Unit) = call({ it.hasBootstrap() }, callback)
+    override fun servers(callback: (Result<ServerList>) -> Unit) = call({ parseServers(it.servers()) }, callback)
 
-    override fun importBootstrap(uri: String, callback: (Result<Unit>) -> Unit) =
-        call({ if (!it.importBootstrap(uri)) throw FlutterError("bad_bootstrap") }, callback)
+    override fun addServer(uri: String, callback: (Result<String>) -> Unit) =
+        call({ it.addServer(uri) ?: throw FlutterError("bad_bootstrap") }, callback)
+
+    override fun renameServer(id: String, name: String, callback: (Result<Unit>) -> Unit) =
+        call({ it.renameServer(id, name) }, callback)
+
+    override fun selectServer(id: String, callback: (Result<Unit>) -> Unit) = call({ it.selectServer(id) }, callback)
+
+    override fun removeServer(id: String, callback: (Result<Unit>) -> Unit) = call({ it.removeServer(id) }, callback)
 
     override fun runProbe(maxSeconds: Long, callback: (Result<List<ProbeResult>>) -> Unit) =
         call(

@@ -6,6 +6,10 @@ enum TunnelID {
   /// asks for it. Unlike app group files it also works between a user and a root process.
   static let changed = "com.rainchan.simplevpn.changed"
   static let powerSaving = "powerSaving"
+  /// ID of the server to connect to. The system also starts the provider without the app.
+  static let server = "server"
+  /// Versions that knew only one server stored its profile under this name and no ID anywhere.
+  static let singleServer = "profile"
 }
 
 /// An error of the core's vocabulary. `details` is what the interface expects for the code.
@@ -23,7 +27,7 @@ enum StartRequest: Codable {
   /// Signs in or out without setting up a tunnel. The session reports itself as connected once
   /// the result can be fetched with `taskResult`; the app then ends it.
   case login(LoginRequest)
-  case logout
+  case logout(server: String)
 
   static let key = "request"
 
@@ -47,6 +51,8 @@ struct LoginRequest: Codable {
     var replace: String?
   }
 
+  /// ID under which the profile is stored.
+  var server: String
   var bootstrap: String
   var username: String
   var password: String
@@ -67,8 +73,8 @@ enum ProviderRequest: Codable {
   /// What the core returned, once the probe finished.
   case probeResult
   case powerSaving(Bool)
-  /// `TaskResult`
-  case logout
+  /// `TaskResult`. Also for a server that the tunnel does not lead to.
+  case logout(server: String)
 }
 
 struct TaskResult: Codable {

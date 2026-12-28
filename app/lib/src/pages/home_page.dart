@@ -7,6 +7,7 @@ import '../format.dart';
 import '../tunnel_api.g.dart';
 import '../tunnel_controller.dart';
 import 'diagnostics_page.dart';
+import 'servers_page.dart';
 import 'settings_page.dart';
 
 class HomePage extends StatefulWidget {
@@ -65,12 +66,7 @@ class _HomePageState extends State<HomePage> with RouteAware {
     final colors = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
     final errorCode = status.errorCode;
-    final running = switch (status.state) {
-      TunnelState.connecting || TunnelState.connected || TunnelState.waitingNetwork => true,
-      // The tunnel keeps blocking traffic after a revocation, so it can still be switched off.
-      TunnelState.failed => errorCode == 'device_revoked',
-      TunnelState.signedOut || TunnelState.disconnected => false,
-    };
+    final server = _controller.selectedServer;
     final connected = status.state == TunnelState.connected;
     return Scaffold(
       appBar: AppBar(
@@ -107,10 +103,19 @@ class _HomePageState extends State<HomePage> with RouteAware {
                 TunnelState.signedOut || TunnelState.disconnected => '未连接',
               }, style: text.headlineSmall),
               if (status.username case final username?) Text(username, style: text.bodyMedium),
+              if (server != null) ...[
+                const SizedBox(height: 8),
+                ActionChip(
+                  avatar: const Icon(Icons.dns_outlined),
+                  label: Text(server.name),
+                  tooltip: '切换服务器',
+                  onPressed: _busy ? null : () => _open(ServersPage(controller: _controller)),
+                ),
+              ],
               const SizedBox(height: 24),
               Transform.scale(
                 scale: 1.5,
-                child: Switch(value: running, onChanged: _busy ? null : (on) => unawaited(_toggle(on))),
+                child: Switch(value: _controller.isTunnelOn, onChanged: _busy ? null : (on) => unawaited(_toggle(on))),
               ),
               const SizedBox(height: 24),
               if (errorCode != null)

@@ -24,22 +24,29 @@ List<Object?> wrapResponse({Object? result, PlatformException? error, bool empty
   }
   return <Object?>[error.code, error.message, error.details];
 }
-
 bool _deepEquals(Object? a, Object? b) {
   if (a is List && b is List) {
-    return a.length == b.length && a.indexed.every(((int, dynamic) item) => _deepEquals(item.$2, b[item.$1]));
+    return a.length == b.length &&
+        a.indexed
+        .every(((int, dynamic) item) => _deepEquals(item.$2, b[item.$1]));
   }
   if (a is Map && b is Map) {
-    return a.length == b.length &&
-        a.entries.every(
-          (MapEntry<Object?, Object?> entry) =>
-              (b as Map<Object?, Object?>).containsKey(entry.key) && _deepEquals(entry.value, b[entry.key]),
-        );
+    return a.length == b.length && a.entries.every((MapEntry<Object?, Object?> entry) =>
+        (b as Map<Object?, Object?>).containsKey(entry.key) &&
+        _deepEquals(entry.value, b[entry.key]));
   }
   return a == b;
 }
 
-enum TunnelState { signedOut, disconnected, connecting, connected, waitingNetwork, failed }
+
+enum TunnelState {
+  signedOut,
+  disconnected,
+  connecting,
+  connected,
+  waitingNetwork,
+  failed,
+}
 
 class TunnelStatus {
   TunnelStatus({
@@ -65,12 +72,18 @@ class TunnelStatus {
   int txBytes;
 
   List<Object?> _toList() {
-    return <Object?>[state, errorCode, username, connectedAtMs, rxBytes, txBytes];
+    return <Object?>[
+      state,
+      errorCode,
+      username,
+      connectedAtMs,
+      rxBytes,
+      txBytes,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static TunnelStatus decode(Object result) {
     result as List<Object?>;
@@ -98,27 +111,36 @@ class TunnelStatus {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class ProbeResult {
-  ProbeResult({required this.idleSeconds, required this.alive});
+  ProbeResult({
+    required this.idleSeconds,
+    required this.alive,
+  });
 
   int idleSeconds;
 
   bool alive;
 
   List<Object?> _toList() {
-    return <Object?>[idleSeconds, alive];
+    return <Object?>[
+      idleSeconds,
+      alive,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static ProbeResult decode(Object result) {
     result as List<Object?>;
-    return ProbeResult(idleSeconds: result[0]! as int, alive: result[1]! as bool);
+    return ProbeResult(
+      idleSeconds: result[0]! as int,
+      alive: result[1]! as bool,
+    );
   }
 
   @override
@@ -135,11 +157,15 @@ class ProbeResult {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class TunnelSettings {
-  TunnelSettings({required this.startOnBoot, required this.powerSaving});
+  TunnelSettings({
+    required this.startOnBoot,
+    required this.powerSaving,
+  });
 
   /// Connect when the device starts.
   bool startOnBoot;
@@ -148,16 +174,21 @@ class TunnelSettings {
   bool powerSaving;
 
   List<Object?> _toList() {
-    return <Object?>[startOnBoot, powerSaving];
+    return <Object?>[
+      startOnBoot,
+      powerSaving,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static TunnelSettings decode(Object result) {
     result as List<Object?>;
-    return TunnelSettings(startOnBoot: result[0]! as bool, powerSaving: result[1]! as bool);
+    return TunnelSettings(
+      startOnBoot: result[0]! as bool,
+      powerSaving: result[1]! as bool,
+    );
   }
 
   @override
@@ -174,8 +205,109 @@ class TunnelSettings {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
+
+class SavedServer {
+  SavedServer({
+    required this.id,
+    required this.name,
+    this.username,
+  });
+
+  String id;
+
+  String name;
+
+  /// Null while this device is not signed in there.
+  String? username;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      id,
+      name,
+      username,
+    ];
+  }
+
+  Object encode() {
+    return _toList();  }
+
+  static SavedServer decode(Object result) {
+    result as List<Object?>;
+    return SavedServer(
+      id: result[0]! as String,
+      name: result[1]! as String,
+      username: result[2] as String?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! SavedServer || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList())
+;
+}
+
+class ServerList {
+  ServerList({
+    required this.servers,
+    this.selected,
+  });
+
+  List<SavedServer> servers;
+
+  /// ID of the server that everything else refers to. Null only while there is none.
+  String? selected;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      servers,
+      selected,
+    ];
+  }
+
+  Object encode() {
+    return _toList();  }
+
+  static ServerList decode(Object result) {
+    result as List<Object?>;
+    return ServerList(
+      servers: (result[0] as List<Object?>?)!.cast<SavedServer>(),
+      selected: result[1] as String?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! ServerList || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList())
+;
+}
+
 
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
@@ -184,17 +316,23 @@ class _PigeonCodec extends StandardMessageCodec {
     if (value is int) {
       buffer.putUint8(4);
       buffer.putInt64(value);
-    } else if (value is TunnelState) {
+    }    else if (value is TunnelState) {
       buffer.putUint8(129);
       writeValue(buffer, value.index);
-    } else if (value is TunnelStatus) {
+    }    else if (value is TunnelStatus) {
       buffer.putUint8(130);
       writeValue(buffer, value.encode());
-    } else if (value is ProbeResult) {
+    }    else if (value is ProbeResult) {
       buffer.putUint8(131);
       writeValue(buffer, value.encode());
-    } else if (value is TunnelSettings) {
+    }    else if (value is TunnelSettings) {
       buffer.putUint8(132);
+      writeValue(buffer, value.encode());
+    }    else if (value is SavedServer) {
+      buffer.putUint8(133);
+      writeValue(buffer, value.encode());
+    }    else if (value is ServerList) {
+      buffer.putUint8(134);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -204,15 +342,19 @@ class _PigeonCodec extends StandardMessageCodec {
   @override
   Object? readValueOfType(int type, ReadBuffer buffer) {
     switch (type) {
-      case 129:
+      case 129: 
         final int? value = readValue(buffer) as int?;
         return value == null ? null : TunnelState.values[value];
-      case 130:
+      case 130: 
         return TunnelStatus.decode(readValue(buffer)!);
-      case 131:
+      case 131: 
         return ProbeResult.decode(readValue(buffer)!);
-      case 132:
+      case 132: 
         return TunnelSettings.decode(readValue(buffer)!);
+      case 133: 
+        return SavedServer.decode(readValue(buffer)!);
+      case 134: 
+        return ServerList.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -226,13 +368,142 @@ class TunnelHost {
   /// available for dependency injection.  If it is left null, the default
   /// BinaryMessenger will be used which routes to the host platform.
   TunnelHost({BinaryMessenger? binaryMessenger, String messageChannelSuffix = ''})
-    : pigeonVar_binaryMessenger = binaryMessenger,
-      pigeonVar_messageChannelSuffix = messageChannelSuffix.isNotEmpty ? '.$messageChannelSuffix' : '';
+      : pigeonVar_binaryMessenger = binaryMessenger,
+        pigeonVar_messageChannelSuffix = messageChannelSuffix.isNotEmpty ? '.$messageChannelSuffix' : '';
   final BinaryMessenger? pigeonVar_binaryMessenger;
 
   static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
 
   final String pigeonVar_messageChannelSuffix;
+
+  Future<ServerList> servers() async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.servers$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as ServerList?)!;
+    }
+  }
+
+  /// Saves the server of a bootstrap link or its JSON form and returns its ID, which is an old one
+  /// if the same configuration is already saved. Only the first server is selected as well.
+  Future<String> addServer(String uri) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.addServer$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[uri]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as String?)!;
+    }
+  }
+
+  Future<void> renameServer(String id, String name) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.renameServer$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[id, name]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else {
+      return;
+    }
+  }
+
+  /// Moves a running tunnel to the server, or stops it if this device is not signed in there.
+  Future<void> selectServer(String id) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.selectServer$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[id]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else {
+      return;
+    }
+  }
+
+  /// Signs out there, if necessary, and forgets the server. Only the tunnel to this server stops.
+  Future<void> removeServer(String id) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.removeServer$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[id]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else {
+      return;
+    }
+  }
 
   /// Signs in. [replaceDevice] is the ID of a device to remove when the account is at its limit.
   Future<void> login(String username, String password, String deviceName, String? replaceDevice) async {
@@ -242,13 +513,9 @@ class TunnelHost {
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
-      username,
-      password,
-      deviceName,
-      replaceDevice,
-    ]);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[username, password, deviceName, replaceDevice]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -263,15 +530,15 @@ class TunnelHost {
   }
 
   Future<void> logout() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.simplevpn.TunnelHost.logout$pigeonVar_messageChannelSuffix';
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.logout$pigeonVar_messageChannelSuffix';
     final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -293,7 +560,8 @@ class TunnelHost {
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -315,7 +583,8 @@ class TunnelHost {
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -330,15 +599,15 @@ class TunnelHost {
   }
 
   Future<TunnelStatus> status() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.simplevpn.TunnelHost.status$pigeonVar_messageChannelSuffix';
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.status$pigeonVar_messageChannelSuffix';
     final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -357,70 +626,17 @@ class TunnelHost {
     }
   }
 
-  /// Whether a bootstrap configuration was imported.
-  Future<bool> hasBootstrap() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.simplevpn.TunnelHost.hasBootstrap$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-    if (pigeonVar_replyList == null) {
-      throw _createConnectionError(pigeonVar_channelName);
-    } else if (pigeonVar_replyList.length > 1) {
-      throw PlatformException(
-        code: pigeonVar_replyList[0]! as String,
-        message: pigeonVar_replyList[1] as String?,
-        details: pigeonVar_replyList[2],
-      );
-    } else if (pigeonVar_replyList[0] == null) {
-      throw PlatformException(
-        code: 'null-error',
-        message: 'Host platform returned null value for non-null return value.',
-      );
-    } else {
-      return (pigeonVar_replyList[0] as bool?)!;
-    }
-  }
-
-  /// Imports a bootstrap link or its JSON form.
-  Future<void> importBootstrap(String uri) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.simplevpn.TunnelHost.importBootstrap$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[uri]);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-    if (pigeonVar_replyList == null) {
-      throw _createConnectionError(pigeonVar_channelName);
-    } else if (pigeonVar_replyList.length > 1) {
-      throw PlatformException(
-        code: pigeonVar_replyList[0]! as String,
-        message: pigeonVar_replyList[1] as String?,
-        details: pigeonVar_replyList[2],
-      );
-    } else {
-      return;
-    }
-  }
-
   /// Measures the idle timeout of the current network and reports it to the server.
   Future<List<ProbeResult>> runProbe(int maxSeconds) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.simplevpn.TunnelHost.runProbe$pigeonVar_messageChannelSuffix';
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.runProbe$pigeonVar_messageChannelSuffix';
     final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[maxSeconds]);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -441,15 +657,15 @@ class TunnelHost {
 
   /// Recent log lines without keys, passwords, domains or addresses.
   Future<String> exportLogs() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.simplevpn.TunnelHost.exportLogs$pigeonVar_messageChannelSuffix';
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.exportLogs$pigeonVar_messageChannelSuffix';
     final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -469,15 +685,15 @@ class TunnelHost {
   }
 
   Future<TunnelSettings> settings() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.simplevpn.TunnelHost.settings$pigeonVar_messageChannelSuffix';
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.settings$pigeonVar_messageChannelSuffix';
     final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -497,15 +713,15 @@ class TunnelHost {
   }
 
   Future<void> updateSettings(TunnelSettings settings) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.simplevpn.TunnelHost.updateSettings$pigeonVar_messageChannelSuffix';
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.updateSettings$pigeonVar_messageChannelSuffix';
     final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[settings]);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -521,15 +737,15 @@ class TunnelHost {
 
   /// A name for this device to suggest at sign-in.
   Future<String> deviceName() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.simplevpn.TunnelHost.deviceName$pigeonVar_messageChannelSuffix';
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.deviceName$pigeonVar_messageChannelSuffix';
     final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
-    final List<Object?>? pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
       throw _createConnectionError(pigeonVar_channelName);
     } else if (pigeonVar_replyList.length > 1) {
@@ -554,34 +770,29 @@ abstract class TunnelEvents {
 
   void onStatus(TunnelStatus status);
 
-  static void setUp(TunnelEvents? api, {BinaryMessenger? binaryMessenger, String messageChannelSuffix = ''}) {
+  static void setUp(TunnelEvents? api, {BinaryMessenger? binaryMessenger, String messageChannelSuffix = '',}) {
     messageChannelSuffix = messageChannelSuffix.isNotEmpty ? '.$messageChannelSuffix' : '';
     {
       final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
-        'dev.flutter.pigeon.simplevpn.TunnelEvents.onStatus$messageChannelSuffix',
-        pigeonChannelCodec,
-        binaryMessenger: binaryMessenger,
-      );
+          'dev.flutter.pigeon.simplevpn.TunnelEvents.onStatus$messageChannelSuffix', pigeonChannelCodec,
+          binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
       } else {
         pigeonVar_channel.setMessageHandler((Object? message) async {
-          assert(message != null, 'Argument for dev.flutter.pigeon.simplevpn.TunnelEvents.onStatus was null.');
+          assert(message != null,
+          'Argument for dev.flutter.pigeon.simplevpn.TunnelEvents.onStatus was null.');
           final List<Object?> args = (message as List<Object?>?)!;
           final TunnelStatus? arg_status = (args[0] as TunnelStatus?);
-          assert(
-            arg_status != null,
-            'Argument for dev.flutter.pigeon.simplevpn.TunnelEvents.onStatus was null, expected non-null TunnelStatus.',
-          );
+          assert(arg_status != null,
+              'Argument for dev.flutter.pigeon.simplevpn.TunnelEvents.onStatus was null, expected non-null TunnelStatus.');
           try {
             api.onStatus(arg_status!);
             return wrapResponse(empty: true);
           } on PlatformException catch (e) {
             return wrapResponse(error: e);
-          } catch (e) {
-            return wrapResponse(
-              error: PlatformException(code: 'error', message: e.toString()),
-            );
+          }          catch (e) {
+            return wrapResponse(error: PlatformException(code: 'error', message: e.toString()));
           }
         });
       }

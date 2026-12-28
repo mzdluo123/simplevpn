@@ -7,12 +7,31 @@ import Tunnel
   import UIKit
 #endif
 
-/// Controls the tunnel from the app. The VPN configuration in the system settings is the record
-/// of who is signed in; the profile stays with the provider.
+/// What the app keeps about a server. The profile stays with the provider, so `username` records
+/// that there is one.
+private struct Server: Codable {
+  var id: String
+  var name: String
+  /// The core's JSON form.
+  var bootstrap: String
+  var username: String?
+}
+
+private struct Servers: Codable {
+  /// ID of the server that the tunnel uses; nil only while there is none.
+  var selected: String?
+  var all: [Server] = []
+
+  var current: Server? { all.first { $0.id == selected } }
+}
+
+/// Controls the tunnel from the app. There is one VPN configuration in the system settings, which
+/// leads to the selected server.
 @MainActor
 final class TunnelManager {
   private enum Key {
-    static let bootstrap = "bootstrap"
+    static let servers = "servers"
+    static let singleBootstrap = "bootstrap"
     static let startOnBoot = "startOnBoot"
     static let powerSaving = "powerSaving"
   }
@@ -57,10 +76,104 @@ final class TunnelManager {
       }, TunnelID.changed as CFString, nil, .deliverImmediately)
   }
 
+  // MARK: Servers
+
+  /// Read every time: while the device was not unlocked yet, iOS may start the app without access to
+  /// its settings.
+  private func servers() async throws -> Servers {
+    if let data = defaults.data(forKey: Key.servers) { return try JSONDecoder().decode(Servers.self, from: data) }
+    // Versions that knew only one server marked the sign-in in the VPN configuration alone.
+    guard let bootstrap = defaults.string(forKey: Key.singleBootstrap) else { return Servers() }
+    try await loadManager()
+    let server = Server(
+      id: TunnelID.singleServer, name: Self.defaultName(bootstrap), bootstrap: bootstrap,
+      username: manager?.protocolConfiguration?.username)
+    let servers = Servers(selected: server.id, all: [server])
+    try store(servers)
+    defaults.removeObject(forKey: Key.singleBootstrap)
+    return servers
+  }
+
+  private func store(_ servers: Servers) throws {
+    defaults.set(try JSONEncoder().encode(servers), forKey: Key.servers)
+  }
+
+  private func change(_ id: String, _ body: (inout Server) -> Void) async throws {
+    var servers = try await servers()
+    guard let index = servers.all.firstIndex(where: { $0.id == id }) else { throw Failure.internalError }
+    body(&servers.all[index])
+    try store(servers)
+  }
+
+  private static func defaultName(_ bootstrap: String) -> String {
+    let json = try? JSONSerialization.jsonObject(with: Data(bootstrap.utf8)) as? [String: Any]
+    let endpoints = json?["endpoints"] as? [[String: Any]]
+    return endpoints?.first?["host"] as? String ?? ""
+  }
+
+  func serverList() async throws -> ServerList {
+    let servers = try await servers()
+    return ServerList(
+      servers: servers.all.map { SavedServer(id: $0.id, name: $0.name, username: $0.username) },
+      selected: servers.selected)
+  }
+
+  /// Returns the ID of the new server, or of the old one with the same configuration.
+  func addServer(_ text: String) async throws -> String {
+    guard let bootstrap = coreString(tunnel_parse_bootstrap(text)) else { throw Failure(code: "bad_bootstrap") }
+    var servers = try await servers()
+    if let old = servers.all.first(where: { $0.bootstrap == bootstrap }) { return old.id }
+    #if os(iOS)
+      // The keychain outlives the app, but after a new installation nothing refers to the old keys.
+      if servers.all.isEmpty { try? ProfileStore.deleteAll() }
+    #endif
+    let server = Server(id: UUID().uuidString, name: Self.defaultName(bootstrap), bootstrap: bootstrap)
+    servers.all.append(server)
+    if servers.selected == nil { servers.selected = server.id }
+    try store(servers)
+    return server.id
+  }
+
+  func renameServer(_ id: String, name: String) async throws {
+    try await change(id) { $0.name = name }
+  }
+
+  func selectServer(_ id: String) async throws {
+    let saved = try await servers()
+    guard saved.selected != id else { return }
+    guard let server = saved.all.first(where: { $0.id == id }) else { throw Failure.internalError }
+    try await loadManager()
+    let wasOn = manager != nil && (!isIdle || manager?.isOnDemandEnabled == true)
+    try await task {
+      // Without a configuration there is nothing to update, and creating one asks the user.
+      if manager != nil { try await save(server: id, username: server.username, onDemand: false) }
+      var servers = try await servers()
+      servers.selected = id
+      try store(servers)
+      await endSession()
+    }
+    if wasOn && server.username != nil { try await start() }
+  }
+
+  /// If the server was selected, the first of the others takes its place.
+  func removeServer(_ id: String) async throws {
+    guard let server = try await servers().all.first(where: { $0.id == id }) else { throw Failure.internalError }
+    try await signOut(server)
+    var servers = try await servers()
+    servers.all.removeAll { $0.id == id }
+    let wasSelected = servers.selected == id
+    if wasSelected { servers.selected = servers.all.first?.id }
+    try store(servers)
+    // The user can also connect in the system settings.
+    if wasSelected, manager != nil, let next = servers.current {
+      try await save(server: next.id, username: next.username, onDemand: false)
+    }
+  }
+
   // MARK: Signing in and out
 
   func login(username: String, password: String, deviceName: String, replace: String?) async throws {
-    guard let bootstrap = defaults.string(forKey: Key.bootstrap) else { throw Failure(code: "bad_bootstrap") }
+    guard let server = try await servers().current else { throw Failure(code: "bad_bootstrap") }
     guard await Self.hasNetwork() else { throw Failure(code: "no_network") }
     #if os(iOS)
       let platform = "ios"
@@ -68,36 +181,62 @@ final class TunnelManager {
       let platform = "macos"
     #endif
     let request = LoginRequest(
-      bootstrap: bootstrap, username: username, password: password,
+      server: server.id, bootstrap: server.bootstrap, username: username, password: password,
       device: .init(name: deviceName, platform: platform, replace: replace))
     try await task {
       try await prepareExtension()
-      try await save(username: nil, onDemand: false)
+      try await loadManager()
+      try await save(server: server.id, username: nil, onDemand: false)
       await endSession()
       try await run(.login(request))
-      try await save(username: username, onDemand: false)
+      try await change(server.id) { $0.username = username }
+      try await save(server: server.id, username: username, onDemand: false)
     }
   }
 
   func logout() async throws {
-    guard try await username() != nil else { return }
+    if let server = try await servers().current { try await signOut(server) }
+  }
+
+  /// Leaves a tunnel to another server alone.
+  private func signOut(_ server: Server) async throws {
+    guard server.username != nil, let current = try await servers().current else { return }
+    let isCurrent = server.id == current.id
     try await task {
       defer {
         #if os(iOS)
           // Holds even if the system refused to start the provider.
-          try? ProfileStore.delete()
+          try? ProfileStore.delete(server: server.id)
         #endif
       }
       try await prepareExtension()
-      // First, so that the system neither restarts the tunnel nor blocks traffic meanwhile.
-      try await save(username: nil, onDemand: false)
-      if isRunning {
-        let result = await request(.logout)
-        await endSession()
-        try Self.check(result)
+      try await loadManager()
+      let onDemand = manager?.isOnDemandEnabled == true
+      if isCurrent {
+        // First, so that the system neither restarts the tunnel nor blocks traffic meanwhile.
+        try await save(server: server.id, username: nil, onDemand: false)
       } else {
+        // The provider can only be asked once the tunnel is up.
+        while !isRunning && !isIdle { await waitForChange(since: changes) }
+      }
+      try await change(server.id) { $0.username = nil }
+      if isRunning {
+        let result = await request(.logout(server: server.id))
+        if isCurrent { await endSession() }
+        try Self.check(result)
+      } else if isCurrent {
         await endSession()
-        try await run(.logout)
+        try await run(.logout(server: server.id))
+      } else {
+        try await save(server: current.id, username: nil, onDemand: false)
+        var failure: Error?
+        do {
+          try await run(.logout(server: server.id))
+        } catch {
+          failure = error
+        }
+        try await save(server: current.id, username: current.username, onDemand: onDemand)
+        if let failure { throw failure }
       }
     }
   }
@@ -148,17 +287,19 @@ final class TunnelManager {
   // MARK: Tunnel
 
   func start() async throws {
-    guard let username = try await username() else { throw Failure.notSignedIn }
+    guard let server = try await servers().current, let username = server.username else { throw Failure.notSignedIn }
     try await prepareExtension()
+    try await loadManager()
     // With an on-demand rule the system connects whenever there is a network, also after a boot.
-    try await save(username: username, onDemand: settings.startOnBoot)
+    try await save(server: server.id, username: username, onDemand: settings.startOnBoot)
     if !isRunning { try startSession(.connect) }
   }
 
   func stop() async throws {
     // Otherwise the system would connect again at once. The next start restores the rule.
-    if let username = try await username(), manager?.isOnDemandEnabled == true {
-      try await save(username: username, onDemand: false)
+    try await loadManager()
+    if let server = try await servers().current, manager?.isOnDemandEnabled == true {
+      try await save(server: server.id, username: server.username, onDemand: false)
     }
     await endSession()
   }
@@ -167,7 +308,10 @@ final class TunnelManager {
     func status(_ state: TunnelState, _ username: String?) -> TunnelStatus {
       TunnelStatus(state: state, username: username, connectedAtMs: 0, rxBytes: 0, txBytes: 0)
     }
-    guard let username = try await username() else { return status(.signedOut, nil) }
+    guard let server = try await servers().current, let username = server.username else {
+      return status(.signedOut, nil)
+    }
+    try await loadManager()
     switch manager?.connection.status {
     case .connecting:
       return status(.connecting, username)
@@ -176,7 +320,8 @@ final class TunnelManager {
       else { return status(isRunning ? .connecting : .disconnected, username) }
       if core.errorCode == Failure.notSignedIn.code {
         // The profile is gone, for example because the device was restored from a backup.
-        try await save(username: nil, onDemand: false)
+        try await change(server.id) { $0.username = nil }
+        try await save(server: server.id, username: nil, onDemand: false)
         await endSession()
         return status(.signedOut, nil)
       }
@@ -205,13 +350,6 @@ final class TunnelManager {
 
   // MARK: Settings
 
-  var hasBootstrap: Bool { defaults.string(forKey: Key.bootstrap) != nil }
-
-  func importBootstrap(_ text: String) throws {
-    guard let json = coreString(tunnel_parse_bootstrap(text)) else { throw Failure(code: "bad_bootstrap") }
-    defaults.set(json, forKey: Key.bootstrap)
-  }
-
   var settings: TunnelSettings {
     TunnelSettings(
       startOnBoot: defaults.bool(forKey: Key.startOnBoot),
@@ -221,9 +359,10 @@ final class TunnelManager {
   func updateSettings(_ settings: TunnelSettings) async throws {
     defaults.set(settings.startOnBoot, forKey: Key.startOnBoot)
     defaults.set(settings.powerSaving, forKey: Key.powerSaving)
-    guard let username = try await username() else { return }
+    guard let server = try await servers().current, let username = server.username else { return }
+    try await loadManager()
     // While disconnected, the rule would connect at once; the next start sets it.
-    try await save(username: username, onDemand: settings.startOnBoot && !isIdle)
+    try await save(server: server.id, username: username, onDemand: settings.startOnBoot && !isIdle)
     _ = await request(.powerSaving(settings.powerSaving))
   }
 
@@ -237,22 +376,22 @@ final class TunnelManager {
 
   // MARK: VPN configuration
 
-  /// Who is signed in, if anyone.
-  private func username() async throws -> String? {
+  /// Finds the configuration in the system settings, if there is one.
+  private func loadManager() async throws {
     // The user may have deleted the configuration in the system settings.
     if manager?.connection.status == .invalid { manager = nil }
     if manager == nil { manager = try await NETunnelProviderManager.loadAllFromPreferences().first }
-    return manager?.protocolConfiguration?.username
   }
 
-  private func save(username: String?, onDemand: Bool) async throws {
+  /// `username` is nil if nobody is signed in to the server, or for a session without a tunnel.
+  private func save(server: String, username: String?, onDemand: Bool) async throws {
     let manager = manager ?? NETunnelProviderManager()
     let tunnel = manager.protocolConfiguration as? NETunnelProviderProtocol ?? NETunnelProviderProtocol()
     tunnel.providerBundleIdentifier = TunnelID.provider
     // Required, but only displayed in the system settings.
     tunnel.serverAddress = "SimpleVPN"
     tunnel.username = username
-    tunnel.providerConfiguration = [TunnelID.powerSaving: settings.powerSaving]
+    tunnel.providerConfiguration = [TunnelID.powerSaving: settings.powerSaving, TunnelID.server: server]
     // Sessions that only sign in or out have no routes and must not block the other traffic.
     tunnel.includeAllNetworks = username != nil
     tunnel.excludeLocalNetworks = false
@@ -282,7 +421,8 @@ final class TunnelManager {
 
   #if os(macOS)
     func uninstall() async throws {
-      try await logout()
+      for server in try await servers().all { try await signOut(server) }
+      try await loadManager()
       await endSession()
       try await manager?.removeFromPreferences()
       manager = nil

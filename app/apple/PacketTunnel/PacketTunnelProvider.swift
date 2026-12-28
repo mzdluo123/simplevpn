@@ -42,8 +42,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       switch request {
       case .login(let login):
         self.runTask(completionHandler) { self.signIn(login) }
-      case .logout:
-        self.runTask(completionHandler) { self.signOut() }
+      case .logout(let server):
+        self.runTask(completionHandler) { self.signOut(server) }
       case .connect:
         self.connect { error in
           guard let failure = error as? Failure, failure == .notSignedIn else { return completionHandler(error) }
@@ -72,21 +72,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   private func connect(_ completion: @escaping (Error?) -> Void) {
+    let configuration = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+    let server = configuration?[TunnelID.server] as? String ?? TunnelID.singleServer
     let profile: String
     do {
-      guard let stored = try ProfileStore.load() else { return completion(Failure.notSignedIn) }
+      guard let stored = try ProfileStore.load(server: server) else { return completion(Failure.notSignedIn) }
       profile = stored
     } catch {
       return completion(error)
     }
-    let configuration = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
     power.saving = configuration?[TunnelID.powerSaving] as? Bool ?? true
     setTunnelNetworkSettings(Self.networkSettings()) { error in
       Self.queue.async {
         if let error { return completion(error) }
         guard !self.stopped else { return completion(Failure.internalError) }
         do {
-          try self.startCore(profile)
+          try self.startCore(profile, server: server)
         } catch {
           return completion(error)
         }
@@ -120,7 +121,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     return settings
   }
 
-  private func startCore(_ profile: String) throws {
+  private func startCore(_ profile: String, server: String) throws {
     let flow = packetFlow
     try TunnelCore.start(
       profile: profile,
@@ -129,13 +130,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       },
       onStatus: { Self.notifyApp() },
       onProfile: { profile in
-        Self.queue.async { self.replaceProfile(profile) }
+        Self.queue.async { self.replaceProfile(profile, server: server) }
       })
   }
 
-  private func replaceProfile(_ profile: String) {
+  private func replaceProfile(_ profile: String, server: String) {
     do {
-      try ProfileStore.save(profile)
+      try ProfileStore.save(profile, server: server)
     } catch {
       log.error("storing the profile failed: \((error as NSError).code)")
     }
@@ -236,7 +237,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       switch reply {
       case .success(let profile):
         do {
-          try ProfileStore.save(profile)
+          try ProfileStore.save(profile, server: request.server)
           return TaskResult()
         } catch {
           log.error("storing the profile failed: \((error as NSError).code)")
@@ -248,14 +249,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
   }
 
-  private func signOut() -> TaskResult {
-    if let profile = Self.queue.sync(execute: { try? ProfileStore.load() }) {
+  private func signOut(_ server: String) -> TaskResult {
+    if let profile = Self.queue.sync(execute: { try? ProfileStore.load(server: server) }) {
       TunnelCore.logout(profile: profile)
     }
     // On the queue, and so after any profile that the core still wanted to store.
     return Self.queue.sync {
       do {
-        try ProfileStore.delete()
+        try ProfileStore.delete(server: server)
         return TaskResult()
       } catch {
         log.error("deleting the profile failed: \((error as NSError).code)")
@@ -290,9 +291,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       power.saving = on
       applyPowerSaving()
       reply(empty)
-    case .logout:
+    case .logout(let server):
       DispatchQueue.global(qos: .userInitiated).async {
-        reply(try? JSONEncoder().encode(self.signOut()))
+        reply(try? JSONEncoder().encode(self.signOut(server)))
       }
     }
   }

@@ -23,6 +23,24 @@ class ServiceTunnelHost : public simplevpn::TunnelHost {
   void Deliver() { client_.Deliver(); }
 
   // simplevpn::TunnelHost:
+  void Servers(
+      std::function<void(simplevpn::ErrorOr<simplevpn::ServerList> reply)>
+          result) override;
+  void AddServer(const std::string& uri,
+                 std::function<void(simplevpn::ErrorOr<std::string> reply)>
+                     result) override;
+  void RenameServer(
+      const std::string& id, const std::string& name,
+      std::function<void(std::optional<simplevpn::FlutterError> reply)> result)
+      override;
+  void SelectServer(
+      const std::string& id,
+      std::function<void(std::optional<simplevpn::FlutterError> reply)> result)
+      override;
+  void RemoveServer(
+      const std::string& id,
+      std::function<void(std::optional<simplevpn::FlutterError> reply)> result)
+      override;
   void Login(const std::string& username, const std::string& password,
              const std::string& device_name, const std::string* replace_device,
              std::function<void(std::optional<simplevpn::FlutterError> reply)>
@@ -36,12 +54,6 @@ class ServiceTunnelHost : public simplevpn::TunnelHost {
   void Status(
       std::function<void(simplevpn::ErrorOr<simplevpn::TunnelStatus> reply)>
           result) override;
-  void HasBootstrap(
-      std::function<void(simplevpn::ErrorOr<bool> reply)> result) override;
-  void ImportBootstrap(
-      const std::string& uri,
-      std::function<void(std::optional<simplevpn::FlutterError> reply)> result)
-      override;
   void RunProbe(
       int64_t max_seconds,
       std::function<void(simplevpn::ErrorOr<flutter::EncodableList> reply)>

@@ -11,6 +11,7 @@ name = "tunnel-service"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
+getrandom.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

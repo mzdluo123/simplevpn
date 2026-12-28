@@ -27,6 +27,8 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Receives the engine's events.
 struct Listener {
+    /// ID of the server that the tunnel leads to.
+    server: String,
     storage: Arc<Storage>,
     events: broadcast::Sender<Status>,
     /// Cleared when the tunnel stops, so that a late update cannot restore a deleted profile.
@@ -42,7 +44,7 @@ impl Platform for Listener {
     fn save_profile(&self, profile: &Profile) {
         block_in_place(|| {
             let may_save = self.may_save.lock().unwrap();
-            if *may_save && let Err(err) = self.storage.save_profile(profile) {
+            if *may_save && let Err(err) = self.storage.save_profile(&self.server, profile) {
                 log::error!("saving the profile: {err}");
             }
         });
@@ -78,6 +80,7 @@ impl Tunnel {
     /// Starts the engine on an open device. Must be called inside the runtime. `lost` fires if
     /// the interface fails later on.
     pub fn start(
+        server: String,
         profile: Profile,
         device: Device,
         storage: Arc<Storage>,
@@ -91,7 +94,7 @@ impl Tunnel {
         let changed = Arc::new(Notify::new());
         let watch = Watch::new(changed).map_err(internal)?;
         let tracker = Tracker::new(device.luid());
-        let listener = Arc::new(Listener { storage, events, may_save: Mutex::new(true) });
+        let listener = Arc::new(Listener { server, storage, events, may_save: Mutex::new(true) });
         let config = EngineConfig { profile, app_version: APP_VERSION.into(), mtu: MTU, low_memory: false };
         let engine = Engine::start(config, listener.clone(), tracker.hook(), device.sink())?;
 

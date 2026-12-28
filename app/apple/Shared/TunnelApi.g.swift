@@ -247,6 +247,70 @@ struct TunnelSettings: Hashable {
   }
 }
 
+/// Generated class from Pigeon that represents data sent in messages.
+struct SavedServer: Hashable {
+  var id: String
+  var name: String
+  /// Null while this device is not signed in there.
+  var username: String? = nil
+
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  static func fromList(_ pigeonVar_list: [Any?]) -> SavedServer? {
+    let id = pigeonVar_list[0] as! String
+    let name = pigeonVar_list[1] as! String
+    let username: String? = nilOrValue(pigeonVar_list[2])
+
+    return SavedServer(
+      id: id,
+      name: name,
+      username: username
+    )
+  }
+  func toList() -> [Any?] {
+    return [
+      id,
+      name,
+      username,
+    ]
+  }
+  static func == (lhs: SavedServer, rhs: SavedServer) -> Bool {
+    return deepEqualsTunnelApi(lhs.toList(), rhs.toList())  }
+  func hash(into hasher: inout Hasher) {
+    deepHashTunnelApi(value: toList(), hasher: &hasher)
+  }
+}
+
+/// Generated class from Pigeon that represents data sent in messages.
+struct ServerList: Hashable {
+  var servers: [SavedServer]
+  /// ID of the server that everything else refers to. Null only while there is none.
+  var selected: String? = nil
+
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  static func fromList(_ pigeonVar_list: [Any?]) -> ServerList? {
+    let servers = pigeonVar_list[0] as! [SavedServer]
+    let selected: String? = nilOrValue(pigeonVar_list[1])
+
+    return ServerList(
+      servers: servers,
+      selected: selected
+    )
+  }
+  func toList() -> [Any?] {
+    return [
+      servers,
+      selected,
+    ]
+  }
+  static func == (lhs: ServerList, rhs: ServerList) -> Bool {
+    return deepEqualsTunnelApi(lhs.toList(), rhs.toList())  }
+  func hash(into hasher: inout Hasher) {
+    deepHashTunnelApi(value: toList(), hasher: &hasher)
+  }
+}
+
 private class TunnelApiPigeonCodecReader: FlutterStandardReader {
   override func readValue(ofType type: UInt8) -> Any? {
     switch type {
@@ -262,6 +326,10 @@ private class TunnelApiPigeonCodecReader: FlutterStandardReader {
       return ProbeResult.fromList(self.readValue() as! [Any?])
     case 132:
       return TunnelSettings.fromList(self.readValue() as! [Any?])
+    case 133:
+      return SavedServer.fromList(self.readValue() as! [Any?])
+    case 134:
+      return ServerList.fromList(self.readValue() as! [Any?])
     default:
       return super.readValue(ofType: type)
     }
@@ -281,6 +349,12 @@ private class TunnelApiPigeonCodecWriter: FlutterStandardWriter {
       super.writeValue(value.toList())
     } else if let value = value as? TunnelSettings {
       super.writeByte(132)
+      super.writeValue(value.toList())
+    } else if let value = value as? SavedServer {
+      super.writeByte(133)
+      super.writeValue(value.toList())
+    } else if let value = value as? ServerList {
+      super.writeByte(134)
       super.writeValue(value.toList())
     } else {
       super.writeValue(value)
@@ -308,16 +382,21 @@ class TunnelApiPigeonCodec: FlutterStandardMessageCodec, @unchecked Sendable {
 ///
 /// Generated protocol from Pigeon that represents a handler of messages from Flutter.
 protocol TunnelHost {
+  func servers(completion: @escaping (Result<ServerList, Error>) -> Void)
+  /// Saves the server of a bootstrap link or its JSON form and returns its ID, which is an old one
+  /// if the same configuration is already saved. Only the first server is selected as well.
+  func addServer(uri: String, completion: @escaping (Result<String, Error>) -> Void)
+  func renameServer(id: String, name: String, completion: @escaping (Result<Void, Error>) -> Void)
+  /// Moves a running tunnel to the server, or stops it if this device is not signed in there.
+  func selectServer(id: String, completion: @escaping (Result<Void, Error>) -> Void)
+  /// Signs out there, if necessary, and forgets the server. Only the tunnel to this server stops.
+  func removeServer(id: String, completion: @escaping (Result<Void, Error>) -> Void)
   /// Signs in. [replaceDevice] is the ID of a device to remove when the account is at its limit.
   func login(username: String, password: String, deviceName: String, replaceDevice: String?, completion: @escaping (Result<Void, Error>) -> Void)
   func logout(completion: @escaping (Result<Void, Error>) -> Void)
   func start(completion: @escaping (Result<Void, Error>) -> Void)
   func stop(completion: @escaping (Result<Void, Error>) -> Void)
   func status(completion: @escaping (Result<TunnelStatus, Error>) -> Void)
-  /// Whether a bootstrap configuration was imported.
-  func hasBootstrap(completion: @escaping (Result<Bool, Error>) -> Void)
-  /// Imports a bootstrap link or its JSON form.
-  func importBootstrap(uri: String, completion: @escaping (Result<Void, Error>) -> Void)
   /// Measures the idle timeout of the current network and reports it to the server.
   func runProbe(maxSeconds: Int64, completion: @escaping (Result<[ProbeResult], Error>) -> Void)
   /// Recent log lines without keys, passwords, domains or addresses.
@@ -334,6 +413,94 @@ class TunnelHostSetup {
   /// Sets up an instance of `TunnelHost` to handle messages through the `binaryMessenger`.
   static func setUp(binaryMessenger: FlutterBinaryMessenger, api: TunnelHost?, messageChannelSuffix: String = "") {
     let channelSuffix = messageChannelSuffix.count > 0 ? ".\(messageChannelSuffix)" : ""
+    let serversChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.simplevpn.TunnelHost.servers\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      serversChannel.setMessageHandler { _, reply in
+        api.servers { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      serversChannel.setMessageHandler(nil)
+    }
+    /// Saves the server of a bootstrap link or its JSON form and returns its ID, which is an old one
+    /// if the same configuration is already saved. Only the first server is selected as well.
+    let addServerChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.simplevpn.TunnelHost.addServer\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      addServerChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let uriArg = args[0] as! String
+        api.addServer(uri: uriArg) { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      addServerChannel.setMessageHandler(nil)
+    }
+    let renameServerChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.simplevpn.TunnelHost.renameServer\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      renameServerChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let idArg = args[0] as! String
+        let nameArg = args[1] as! String
+        api.renameServer(id: idArg, name: nameArg) { result in
+          switch result {
+          case .success:
+            reply(wrapResult(nil))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      renameServerChannel.setMessageHandler(nil)
+    }
+    /// Moves a running tunnel to the server, or stops it if this device is not signed in there.
+    let selectServerChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.simplevpn.TunnelHost.selectServer\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      selectServerChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let idArg = args[0] as! String
+        api.selectServer(id: idArg) { result in
+          switch result {
+          case .success:
+            reply(wrapResult(nil))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      selectServerChannel.setMessageHandler(nil)
+    }
+    /// Signs out there, if necessary, and forgets the server. Only the tunnel to this server stops.
+    let removeServerChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.simplevpn.TunnelHost.removeServer\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      removeServerChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let idArg = args[0] as! String
+        api.removeServer(id: idArg) { result in
+          switch result {
+          case .success:
+            reply(wrapResult(nil))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      removeServerChannel.setMessageHandler(nil)
+    }
     /// Signs in. [replaceDevice] is the ID of a device to remove when the account is at its limit.
     let loginChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.simplevpn.TunnelHost.login\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
@@ -414,40 +581,6 @@ class TunnelHostSetup {
       }
     } else {
       statusChannel.setMessageHandler(nil)
-    }
-    /// Whether a bootstrap configuration was imported.
-    let hasBootstrapChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.simplevpn.TunnelHost.hasBootstrap\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
-    if let api = api {
-      hasBootstrapChannel.setMessageHandler { _, reply in
-        api.hasBootstrap { result in
-          switch result {
-          case .success(let res):
-            reply(wrapResult(res))
-          case .failure(let error):
-            reply(wrapError(error))
-          }
-        }
-      }
-    } else {
-      hasBootstrapChannel.setMessageHandler(nil)
-    }
-    /// Imports a bootstrap link or its JSON form.
-    let importBootstrapChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.simplevpn.TunnelHost.importBootstrap\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
-    if let api = api {
-      importBootstrapChannel.setMessageHandler { message, reply in
-        let args = message as! [Any?]
-        let uriArg = args[0] as! String
-        api.importBootstrap(uri: uriArg) { result in
-          switch result {
-          case .success:
-            reply(wrapResult(nil))
-          case .failure(let error):
-            reply(wrapError(error))
-          }
-        }
-      }
-    } else {
-      importBootstrapChannel.setMessageHandler(nil)
     }
     /// Measures the idle timeout of the current network and reports it to the server.
     let runProbeChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.simplevpn.TunnelHost.runProbe\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)

@@ -8,9 +8,7 @@ import '../copy_logs.dart';
 import '../errors.dart';
 import '../tunnel_controller.dart';
 import 'bootstrap_page.dart';
-
-/// Bootstrap link shipped with the installer; empty if users have to import one.
-const _bundledBootstrap = 'assets/bootstrap.txt';
+import 'servers_page.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key, required this.controller});
@@ -25,37 +23,13 @@ class _LoginPageState extends State<LoginPage> {
   final _username = TextEditingController();
   final _password = TextEditingController();
   bool _busy = false;
-  bool _needsBootstrap = false;
   String? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_checkBootstrap());
-  }
 
   @override
   void dispose() {
     _username.dispose();
     _password.dispose();
     super.dispose();
-  }
-
-  Future<void> _checkBootstrap() async {
-    try {
-      await _importBundled();
-      final missing = !await widget.controller.host.hasBootstrap();
-      if (mounted) setState(() => _needsBootstrap = missing);
-    } on PlatformException {
-      // Signing in runs into the same error and explains it.
-    }
-  }
-
-  Future<void> _importBundled() async {
-    final host = widget.controller.host;
-    if (await host.hasBootstrap()) return;
-    final bundled = (await rootBundle.loadString(_bundledBootstrap)).trim();
-    if (bundled.isNotEmpty) await host.importBootstrap(bundled);
   }
 
   Future<void> _login() async {
@@ -71,7 +45,6 @@ class _LoginPageState extends State<LoginPage> {
     });
     String? error;
     try {
-      await _importBundled();
       final device = await widget.controller.host.deviceName();
       String? replace;
       while (true) {
@@ -129,29 +102,48 @@ class _LoginPageState extends State<LoginPage> {
       : MaterialLocalizations.of(context).formatShortDate(DateTime.fromMillisecondsSinceEpoch(seconds * 1000));
 
   Future<void> _openBootstrap() async {
-    final imported = await Navigator.push<bool>(
+    final server = await Navigator.push<String>(
       context,
       MaterialPageRoute(builder: (_) => BootstrapPage(host: widget.controller.host)),
     );
-    if (imported == true && mounted) {
-      setState(() {
-        _needsBootstrap = false;
-        _error = null;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('引导配置已导入。')));
-    }
+    if (server == null) return;
+    await widget.controller.refresh();
+    if (!mounted) return;
+    setState(() => _error = null);
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('引导配置已导入。')));
+  }
+
+  Future<void> _openServers() async {
+    final before = widget.controller.servers?.selected;
+    await Navigator.push(context, MaterialPageRoute<void>(builder: (_) => ServersPage(controller: widget.controller)));
+    // The error and the input belong to the old server.
+    if (!mounted || widget.controller.servers?.selected == before) return;
+    _username.clear();
+    _password.clear();
+    setState(() => _error = null);
   }
 
   @override
   Widget build(BuildContext context) {
     final error = _error;
-    final bootstrapTile = ListTile(
-      leading: const Icon(Icons.qr_code_scanner),
-      title: const Text('导入引导配置'),
-      subtitle: Text(_needsBootstrap ? '首次登录前，扫描管理员提供的二维码或输入链接' : '更换服务器时，扫描管理员提供的二维码或输入链接'),
-      enabled: !_busy,
-      onTap: () => unawaited(_openBootstrap()),
-    );
+    final loaded = widget.controller.servers != null;
+    final serverTile = switch (widget.controller.selectedServer) {
+      final server? => ListTile(
+        leading: const Icon(Icons.dns_outlined),
+        title: Text(server.name),
+        subtitle: const Text('切换或添加服务器'),
+        trailing: const Icon(Icons.chevron_right),
+        enabled: !_busy,
+        onTap: () => unawaited(_openServers()),
+      ),
+      null => ListTile(
+        leading: const Icon(Icons.qr_code_scanner),
+        title: const Text('导入引导配置'),
+        subtitle: const Text('首次登录前，扫描管理员提供的二维码或输入链接'),
+        enabled: !_busy,
+        onTap: () => unawaited(_openBootstrap()),
+      ),
+    };
     return Scaffold(
       body: SafeArea(
         child: Center(
@@ -164,8 +156,8 @@ class _LoginPageState extends State<LoginPage> {
                 children: [
                   Text('登录', style: Theme.of(context).textTheme.headlineMedium),
                   const SizedBox(height: 24),
-                  if (_needsBootstrap) ...[
-                    Card.outlined(margin: EdgeInsets.zero, clipBehavior: Clip.antiAlias, child: bootstrapTile),
+                  if (loaded) ...[
+                    Card.outlined(margin: EdgeInsets.zero, clipBehavior: Clip.antiAlias, child: serverTile),
                     const SizedBox(height: 16),
                   ],
                   TextField(
@@ -199,7 +191,6 @@ class _LoginPageState extends State<LoginPage> {
                     title: const Text('高级'),
                     shape: const Border(),
                     children: [
-                      if (!_needsBootstrap) bootstrapTile,
                       ListTile(
                         leading: const Icon(Icons.copy),
                         title: const Text('导出日志'),

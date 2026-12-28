@@ -3,20 +3,23 @@ import Foundation
 #if os(iOS)
   import Security
 
-  /// Keeps the profile, which contains the device's private key, in the keychain. The access group
-  /// is the only one in the entitlements of the app and the extension, and therefore the default.
-  /// The app only deletes the item; it never reads it.
+  /// Keeps the profile of each server, which contains the device's private key, in the keychain. The
+  /// access group is the only one in the entitlements of the app and the extension, and therefore the
+  /// default. The app only deletes items; it never reads them.
   enum ProfileStore {
-    private static let item: [CFString: Any] = [
+    private static let items: [CFString: Any] = [
       kSecClass: kSecClassGenericPassword,
       kSecAttrService: "com.rainchan.simplevpn",
-      kSecAttrAccount: "profile",
       kSecAttrSynchronizable: false,
     ]
 
+    private static func item(_ server: String) -> [CFString: Any] {
+      items.merging([kSecAttrAccount: server]) { $1 }
+    }
+
     /// Nil if there is none. Throws while the device was not unlocked since it started.
-    static func load() throws -> String? {
-      var query = item
+    static func load(server: String) throws -> String? {
+      var query = item(server)
       query[kSecReturnData] = true
       var result: CFTypeRef?
       let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -25,18 +28,27 @@ import Foundation
       return (result as? Data).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    static func save(_ profile: String) throws {
+    static func save(_ profile: String, server: String) throws {
       let value: [CFString: Any] = [
         kSecValueData: Data(profile.utf8),
         kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
       ]
+      let item = item(server)
       let status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
       if status != errSecItemNotFound { return try check(status) }
       try check(SecItemAdd(item.merging(value) { $1 } as CFDictionary, nil))
     }
 
-    static func delete() throws {
-      let status = SecItemDelete(item as CFDictionary)
+    static func delete(server: String) throws {
+      try delete(item(server))
+    }
+
+    static func deleteAll() throws {
+      try delete(items)
+    }
+
+    private static func delete(_ query: [CFString: Any]) throws {
+      let status = SecItemDelete(query as CFDictionary)
       if status != errSecItemNotFound { try check(status) }
     }
 
@@ -45,29 +57,29 @@ import Foundation
     }
   }
 #else
-  /// Keeps the profile, which contains the device's private key, in a file of the system
-  /// extension's container below /var/root that only root can read.
+  /// Keeps the profile of each server, which contains the device's private key, in a file of the
+  /// system extension's container below /var/root that only root can read.
   ///
   /// The extension runs as root outside of any login session, so it has no data protection
   /// keychain. The System keychain would not be safer, because its key is a file that root can
   /// read as well, and it lies outside of the extension's sandbox. FileVault encrypts either.
   enum ProfileStore {
-    private static func file() throws -> URL {
+    private static func file(_ server: String) throws -> URL {
       let support = try FileManager.default.url(
         for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-      return support.appendingPathComponent("Tunnel", isDirectory: true).appendingPathComponent("profile.json")
+      return support.appendingPathComponent("Tunnel", isDirectory: true).appendingPathComponent("\(server).json")
     }
 
-    static func load() throws -> String? {
+    static func load(server: String) throws -> String? {
       do {
-        return try String(contentsOf: file(), encoding: .utf8)
+        return try String(contentsOf: file(server), encoding: .utf8)
       } catch CocoaError.fileReadNoSuchFile {
         return nil
       }
     }
 
-    static func save(_ profile: String) throws {
-      let file = try file()
+    static func save(_ profile: String, server: String) throws {
+      let file = try file(server)
       var folder = file.deletingLastPathComponent()
       // The folder protects the file from the moment it is created.
       try FileManager.default.createDirectory(
@@ -79,9 +91,9 @@ import Foundation
       try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
-    static func delete() throws {
+    static func delete(server: String) throws {
       do {
-        try FileManager.default.removeItem(at: file())
+        try FileManager.default.removeItem(at: file(server))
       } catch CocoaError.fileNoSuchFile {}
     }
   }

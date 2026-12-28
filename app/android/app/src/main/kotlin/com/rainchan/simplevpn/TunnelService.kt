@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.RemoteCallbackList
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Owns the virtual interface and the Rust core. */
@@ -24,8 +25,10 @@ class TunnelService : VpnService() {
     private lateinit var store: Store
     private val clients = RemoteCallbackList<ITunnelCallback>()
 
-    /** Serializes start, stop and sign-out, which arrive on different threads. */
+    /** Serializes everything that changes the tunnel or the servers, which arrives on different threads. */
     private val lock = Any()
+
+    /** Whether there is a tunnel, which always leads to the selected server. */
     private var running = false
 
     override fun onCreate() {
@@ -63,34 +66,38 @@ class TunnelService : VpnService() {
         super.onDestroy()
     }
 
-    private fun startTunnel(): Boolean =
-        synchronized(lock) {
-            if (running) return true
-            val config = config() ?: return false
-            // Null means that the user withdrew the permission.
-            val tun = establish() ?: return false
-            if (!TunnelCore.start(config, callbacks)) {
-                tun.close()
-                return false
-            }
-            running = true
-            store.connected = true
-            TunnelCore.attachFd(tun.detachFd())
-            networks.start()
-            screen.start()
-            true
+    private fun startTunnel(): Boolean = synchronized(lock) { running || connect() }
+
+    /** Connects to the selected server. The caller holds [lock], and there is no tunnel. */
+    private fun connect(): Boolean {
+        val server = store.servers.selected ?: return false
+        val config = config(server) ?: return false
+        // Null means that the user withdrew the permission.
+        val tun = establish() ?: return false
+        if (!TunnelCore.start(config, Callbacks(server))) {
+            tun.close()
+            return false
         }
+        running = true
+        store.connected = true
+        TunnelCore.attachFd(tun.detachFd())
+        networks.start()
+        screen.start()
+        return true
+    }
+
+    /** The caller holds [lock]. */
+    private fun disconnect() {
+        if (!running) return
+        running = false
+        store.connected = false
+        screen.stop()
+        networks.stop()
+        TunnelCore.stop()
+    }
 
     private fun stopTunnel() {
-        synchronized(lock) {
-            if (running) {
-                running = false
-                store.connected = false
-                screen.stop()
-                networks.stop()
-                TunnelCore.stop()
-            }
-        }
+        synchronized(lock) { disconnect() }
         leaveForeground()
         publish(currentStatus())
     }
@@ -110,8 +117,9 @@ class TunnelService : VpnService() {
             .apply { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) setMetered(false) }
             .establish()
 
-    private fun config(): String? {
-        val profile = store.profile ?: return null
+    /** Null if this device is not signed in to the server. */
+    private fun config(server: String): String? {
+        val profile = store.profile(server) ?: return null
         return JSONObject()
             .put("profile", JSONObject(profile))
             .put("app_version", BuildConfig.VERSION_NAME)
@@ -119,23 +127,24 @@ class TunnelService : VpnService() {
             .toString()
     }
 
-    private val callbacks =
-        object : TunnelCore.Callbacks {
-            override fun onStatus(json: String) = publish(json)
+    /** A tunnel only ever stores the profile of the server that it was started for. */
+    private inner class Callbacks(private val server: String) : TunnelCore.Callbacks {
+        override fun onStatus(json: String) = publish(json)
 
-            override fun onProfile(json: String) {
-                store.profile = json
-            }
-        }
+        override fun onProfile(json: String) = store.saveProfile(server, json)
+    }
 
     private fun currentStatus(): String {
         TunnelCore.status()?.let { return it }
-        val profile = store.profile
+        val username = store.servers.selected?.let(::username)
         return JSONObject()
-            .put("state", if (profile == null) "signedOut" else "disconnected")
-            .put("username", profile?.let { JSONObject(it).getString("username") } ?: JSONObject.NULL)
+            .put("state", if (username == null) "signedOut" else "disconnected")
+            .put("username", username ?: JSONObject.NULL)
             .toString()
     }
+
+    /** Null if this device is not signed in to the server. */
+    private fun username(server: String): String? = store.profile(server)?.let { JSONObject(it).getString("username") }
 
     private fun publish(json: String) {
         synchronized(clients) {
@@ -217,31 +226,74 @@ class TunnelService : VpnService() {
                 deviceName: String,
                 replaceDevice: String?,
             ): String? {
-                val bootstrap = store.bootstrap ?: return error("bad_bootstrap")
+                val servers = store.servers
+                val server = servers.find(servers.selected ?: return error("bad_bootstrap"))
                 val device =
                     JSONObject().put("name", deviceName).put("platform", "android").putOpt("replace", replaceDevice)
-                val result = TunnelCore.login(bootstrap, username, password, device.toString(), callbacks)
+                val result =
+                    TunnelCore.login(server.bootstrap, username, password, device.toString(), Callbacks(server.id))
                 val answer = JSONObject(result ?: return error("internal"))
                 answer.optJSONObject("error")?.let { return it.toString() }
-                store.profile = answer.getJSONObject("profile").toString()
+                store.saveProfile(server.id, answer.getJSONObject("profile").toString())
                 publish(currentStatus())
                 return null
             }
 
             override fun logout() {
                 synchronized(lock) {
-                    // The local key goes away even if the server cannot be reached.
-                    config()?.let { TunnelCore.logout(it, callbacks) }
-                    store.profile = null
+                    store.servers.selected?.let { server ->
+                        // The local key goes away even if the server cannot be reached.
+                        config(server)?.let { TunnelCore.logout(it, Callbacks(server)) }
+                        store.deleteProfile(server)
+                    }
+                    disconnect()
                 }
                 stopTunnel()
             }
 
-            override fun hasBootstrap() = store.bootstrap != null
+            override fun servers(): String {
+                val servers = store.servers
+                val all = JSONArray()
+                for ((id, name) in servers.all) {
+                    all.put(JSONObject().put("id", id).put("name", name).putOpt("username", username(id)))
+                }
+                return JSONObject().putOpt("selected", servers.selected).put("servers", all).toString()
+            }
 
-            override fun importBootstrap(text: String): Boolean {
-                store.bootstrap = TunnelCore.parseBootstrap(text) ?: return false
-                return true
+            override fun addServer(bootstrap: String): String? {
+                val id = store.addServer(TunnelCore.parseBootstrap(bootstrap) ?: return null)
+                publish(currentStatus())
+                return id
+            }
+
+            override fun renameServer(id: String, name: String) {
+                store.renameServer(id, name)
+                publish(currentStatus())
+            }
+
+            override fun selectServer(id: String) {
+                val connected =
+                    synchronized(lock) {
+                        if (id == store.servers.selected) return
+                        store.selectServer(id)
+                        val wasRunning = running
+                        disconnect()
+                        wasRunning && connect()
+                    }
+                if (connected) publish(currentStatus()) else stopTunnel()
+            }
+
+            override fun removeServer(id: String) {
+                val config =
+                    synchronized(lock) {
+                        if (id == store.servers.selected) logout()
+                        val config = config(id)
+                        store.removeServer(id)
+                        config
+                    }
+                publish(currentStatus())
+                // Outside of the lock, because it takes a while and does not concern the tunnel.
+                config?.let { TunnelCore.logout(it, Callbacks(id)) }
             }
 
             override fun probe(maxSeconds: Int): String = TunnelCore.probe(maxSeconds) ?: "[]"

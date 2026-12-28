@@ -21,6 +21,11 @@ impl Profile {
         decode_key(&self.private_key).map(Zeroizing::new)
     }
 
+    /// Whether both belong to the same sign-in. Every sign-in generates its own key.
+    pub fn is_same_device(&self, other: &Self) -> bool {
+        self.private_key == other.private_key
+    }
+
     /// Endpoints in the order they are tried.
     pub fn candidates(&self) -> Vec<Endpoint> {
         let mut all: Vec<Endpoint> = Vec::new();

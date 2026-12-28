@@ -174,6 +174,73 @@ class TunnelSettings {
 };
 
 
+// Generated class from Pigeon that represents data sent in messages.
+class SavedServer {
+ public:
+  // Constructs an object setting all non-nullable fields.
+  explicit SavedServer(
+    const std::string& id,
+    const std::string& name);
+
+  // Constructs an object setting all fields.
+  explicit SavedServer(
+    const std::string& id,
+    const std::string& name,
+    const std::string* username);
+
+  const std::string& id() const;
+  void set_id(std::string_view value_arg);
+
+  const std::string& name() const;
+  void set_name(std::string_view value_arg);
+
+  // Null while this device is not signed in there.
+  const std::string* username() const;
+  void set_username(const std::string_view* value_arg);
+  void set_username(std::string_view value_arg);
+
+ private:
+  static SavedServer FromEncodableList(const flutter::EncodableList& list);
+  flutter::EncodableList ToEncodableList() const;
+  friend class TunnelHost;
+  friend class TunnelEvents;
+  friend class PigeonInternalCodecSerializer;
+  std::string id_;
+  std::string name_;
+  std::optional<std::string> username_;
+};
+
+
+// Generated class from Pigeon that represents data sent in messages.
+class ServerList {
+ public:
+  // Constructs an object setting all non-nullable fields.
+  explicit ServerList(const flutter::EncodableList& servers);
+
+  // Constructs an object setting all fields.
+  explicit ServerList(
+    const flutter::EncodableList& servers,
+    const std::string* selected);
+
+  const flutter::EncodableList& servers() const;
+  void set_servers(const flutter::EncodableList& value_arg);
+
+  // ID of the server that everything else refers to. Null only while there is none.
+  const std::string* selected() const;
+  void set_selected(const std::string_view* value_arg);
+  void set_selected(std::string_view value_arg);
+
+ private:
+  static ServerList FromEncodableList(const flutter::EncodableList& list);
+  flutter::EncodableList ToEncodableList() const;
+  friend class TunnelHost;
+  friend class TunnelEvents;
+  friend class PigeonInternalCodecSerializer;
+  flutter::EncodableList servers_;
+  std::optional<std::string> selected_;
+};
+
+
 class PigeonInternalCodecSerializer : public flutter::StandardCodecSerializer {
  public:
   PigeonInternalCodecSerializer();
@@ -200,6 +267,24 @@ class TunnelHost {
   TunnelHost(const TunnelHost&) = delete;
   TunnelHost& operator=(const TunnelHost&) = delete;
   virtual ~TunnelHost() {}
+  virtual void Servers(std::function<void(ErrorOr<ServerList> reply)> result) = 0;
+  // Saves the server of a bootstrap link or its JSON form and returns its ID, which is an old one
+  // if the same configuration is already saved. Only the first server is selected as well.
+  virtual void AddServer(
+    const std::string& uri,
+    std::function<void(ErrorOr<std::string> reply)> result) = 0;
+  virtual void RenameServer(
+    const std::string& id,
+    const std::string& name,
+    std::function<void(std::optional<FlutterError> reply)> result) = 0;
+  // Moves a running tunnel to the server, or stops it if this device is not signed in there.
+  virtual void SelectServer(
+    const std::string& id,
+    std::function<void(std::optional<FlutterError> reply)> result) = 0;
+  // Signs out there, if necessary, and forgets the server. Only the tunnel to this server stops.
+  virtual void RemoveServer(
+    const std::string& id,
+    std::function<void(std::optional<FlutterError> reply)> result) = 0;
   // Signs in. [replaceDevice] is the ID of a device to remove when the account is at its limit.
   virtual void Login(
     const std::string& username,
@@ -211,12 +296,6 @@ class TunnelHost {
   virtual void Start(std::function<void(std::optional<FlutterError> reply)> result) = 0;
   virtual void Stop(std::function<void(std::optional<FlutterError> reply)> result) = 0;
   virtual void Status(std::function<void(ErrorOr<TunnelStatus> reply)> result) = 0;
-  // Whether a bootstrap configuration was imported.
-  virtual void HasBootstrap(std::function<void(ErrorOr<bool> reply)> result) = 0;
-  // Imports a bootstrap link or its JSON form.
-  virtual void ImportBootstrap(
-    const std::string& uri,
-    std::function<void(std::optional<FlutterError> reply)> result) = 0;
   // Measures the idle timeout of the current network and reports it to the server.
   virtual void RunProbe(
     int64_t max_seconds,

@@ -227,6 +227,124 @@ TunnelSettings TunnelSettings::FromEncodableList(const EncodableList& list) {
   return decoded;
 }
 
+// SavedServer
+
+SavedServer::SavedServer(
+  const std::string& id,
+  const std::string& name)
+ : id_(id),
+    name_(name) {}
+
+SavedServer::SavedServer(
+  const std::string& id,
+  const std::string& name,
+  const std::string* username)
+ : id_(id),
+    name_(name),
+    username_(username ? std::optional<std::string>(*username) : std::nullopt) {}
+
+const std::string& SavedServer::id() const {
+  return id_;
+}
+
+void SavedServer::set_id(std::string_view value_arg) {
+  id_ = value_arg;
+}
+
+
+const std::string& SavedServer::name() const {
+  return name_;
+}
+
+void SavedServer::set_name(std::string_view value_arg) {
+  name_ = value_arg;
+}
+
+
+const std::string* SavedServer::username() const {
+  return username_ ? &(*username_) : nullptr;
+}
+
+void SavedServer::set_username(const std::string_view* value_arg) {
+  username_ = value_arg ? std::optional<std::string>(*value_arg) : std::nullopt;
+}
+
+void SavedServer::set_username(std::string_view value_arg) {
+  username_ = value_arg;
+}
+
+
+EncodableList SavedServer::ToEncodableList() const {
+  EncodableList list;
+  list.reserve(3);
+  list.push_back(EncodableValue(id_));
+  list.push_back(EncodableValue(name_));
+  list.push_back(username_ ? EncodableValue(*username_) : EncodableValue());
+  return list;
+}
+
+SavedServer SavedServer::FromEncodableList(const EncodableList& list) {
+  SavedServer decoded(
+    std::get<std::string>(list[0]),
+    std::get<std::string>(list[1]));
+  auto& encodable_username = list[2];
+  if (!encodable_username.IsNull()) {
+    decoded.set_username(std::get<std::string>(encodable_username));
+  }
+  return decoded;
+}
+
+// ServerList
+
+ServerList::ServerList(const EncodableList& servers)
+ : servers_(servers) {}
+
+ServerList::ServerList(
+  const EncodableList& servers,
+  const std::string* selected)
+ : servers_(servers),
+    selected_(selected ? std::optional<std::string>(*selected) : std::nullopt) {}
+
+const EncodableList& ServerList::servers() const {
+  return servers_;
+}
+
+void ServerList::set_servers(const EncodableList& value_arg) {
+  servers_ = value_arg;
+}
+
+
+const std::string* ServerList::selected() const {
+  return selected_ ? &(*selected_) : nullptr;
+}
+
+void ServerList::set_selected(const std::string_view* value_arg) {
+  selected_ = value_arg ? std::optional<std::string>(*value_arg) : std::nullopt;
+}
+
+void ServerList::set_selected(std::string_view value_arg) {
+  selected_ = value_arg;
+}
+
+
+EncodableList ServerList::ToEncodableList() const {
+  EncodableList list;
+  list.reserve(2);
+  list.push_back(EncodableValue(servers_));
+  list.push_back(selected_ ? EncodableValue(*selected_) : EncodableValue());
+  return list;
+}
+
+ServerList ServerList::FromEncodableList(const EncodableList& list) {
+  ServerList decoded(
+    std::get<EncodableList>(list[0]));
+  auto& encodable_selected = list[1];
+  if (!encodable_selected.IsNull()) {
+    decoded.set_selected(std::get<std::string>(encodable_selected));
+  }
+  return decoded;
+}
+
 
 PigeonInternalCodecSerializer::PigeonInternalCodecSerializer() {}
 
@@ -247,6 +365,12 @@ EncodableValue PigeonInternalCodecSerializer::ReadValueOfType(
       }
     case 132: {
         return CustomEncodableValue(TunnelSettings::FromEncodableList(std::get<EncodableList>(ReadValue(stream))));
+      }
+    case 133: {
+        return CustomEncodableValue(SavedServer::FromEncodableList(std::get<EncodableList>(ReadValue(stream))));
+      }
+    case 134: {
+        return CustomEncodableValue(ServerList::FromEncodableList(std::get<EncodableList>(ReadValue(stream))));
       }
     default:
       return flutter::StandardCodecSerializer::ReadValueOfType(type, stream);
@@ -277,6 +401,16 @@ void PigeonInternalCodecSerializer::WriteValue(
       WriteValue(EncodableValue(std::any_cast<TunnelSettings>(*custom_value).ToEncodableList()), stream);
       return;
     }
+    if (custom_value->type() == typeid(SavedServer)) {
+      stream->WriteByte(133);
+      WriteValue(EncodableValue(std::any_cast<SavedServer>(*custom_value).ToEncodableList()), stream);
+      return;
+    }
+    if (custom_value->type() == typeid(ServerList)) {
+      stream->WriteByte(134);
+      WriteValue(EncodableValue(std::any_cast<ServerList>(*custom_value).ToEncodableList()), stream);
+      return;
+    }
   }
   flutter::StandardCodecSerializer::WriteValue(value, stream);
 }
@@ -298,6 +432,150 @@ void TunnelHost::SetUp(
   TunnelHost* api,
   const std::string& message_channel_suffix) {
   const std::string prepended_suffix = message_channel_suffix.length() > 0 ? std::string(".") + message_channel_suffix : "";
+  {
+    BasicMessageChannel<> channel(binary_messenger, "dev.flutter.pigeon.simplevpn.TunnelHost.servers" + prepended_suffix, &GetCodec());
+    if (api != nullptr) {
+      channel.SetMessageHandler([api](const EncodableValue& message, const flutter::MessageReply<EncodableValue>& reply) {
+        try {
+          api->Servers([reply](ErrorOr<ServerList>&& output) {
+            if (output.has_error()) {
+              reply(WrapError(output.error()));
+              return;
+            }
+            EncodableList wrapped;
+            wrapped.push_back(CustomEncodableValue(std::move(output).TakeValue()));
+            reply(EncodableValue(std::move(wrapped)));
+          });
+        } catch (const std::exception& exception) {
+          reply(WrapError(exception.what()));
+        }
+      });
+    } else {
+      channel.SetMessageHandler(nullptr);
+    }
+  }
+  {
+    BasicMessageChannel<> channel(binary_messenger, "dev.flutter.pigeon.simplevpn.TunnelHost.addServer" + prepended_suffix, &GetCodec());
+    if (api != nullptr) {
+      channel.SetMessageHandler([api](const EncodableValue& message, const flutter::MessageReply<EncodableValue>& reply) {
+        try {
+          const auto& args = std::get<EncodableList>(message);
+          const auto& encodable_uri_arg = args.at(0);
+          if (encodable_uri_arg.IsNull()) {
+            reply(WrapError("uri_arg unexpectedly null."));
+            return;
+          }
+          const auto& uri_arg = std::get<std::string>(encodable_uri_arg);
+          api->AddServer(uri_arg, [reply](ErrorOr<std::string>&& output) {
+            if (output.has_error()) {
+              reply(WrapError(output.error()));
+              return;
+            }
+            EncodableList wrapped;
+            wrapped.push_back(EncodableValue(std::move(output).TakeValue()));
+            reply(EncodableValue(std::move(wrapped)));
+          });
+        } catch (const std::exception& exception) {
+          reply(WrapError(exception.what()));
+        }
+      });
+    } else {
+      channel.SetMessageHandler(nullptr);
+    }
+  }
+  {
+    BasicMessageChannel<> channel(binary_messenger, "dev.flutter.pigeon.simplevpn.TunnelHost.renameServer" + prepended_suffix, &GetCodec());
+    if (api != nullptr) {
+      channel.SetMessageHandler([api](const EncodableValue& message, const flutter::MessageReply<EncodableValue>& reply) {
+        try {
+          const auto& args = std::get<EncodableList>(message);
+          const auto& encodable_id_arg = args.at(0);
+          if (encodable_id_arg.IsNull()) {
+            reply(WrapError("id_arg unexpectedly null."));
+            return;
+          }
+          const auto& id_arg = std::get<std::string>(encodable_id_arg);
+          const auto& encodable_name_arg = args.at(1);
+          if (encodable_name_arg.IsNull()) {
+            reply(WrapError("name_arg unexpectedly null."));
+            return;
+          }
+          const auto& name_arg = std::get<std::string>(encodable_name_arg);
+          api->RenameServer(id_arg, name_arg, [reply](std::optional<FlutterError>&& output) {
+            if (output.has_value()) {
+              reply(WrapError(output.value()));
+              return;
+            }
+            EncodableList wrapped;
+            wrapped.push_back(EncodableValue());
+            reply(EncodableValue(std::move(wrapped)));
+          });
+        } catch (const std::exception& exception) {
+          reply(WrapError(exception.what()));
+        }
+      });
+    } else {
+      channel.SetMessageHandler(nullptr);
+    }
+  }
+  {
+    BasicMessageChannel<> channel(binary_messenger, "dev.flutter.pigeon.simplevpn.TunnelHost.selectServer" + prepended_suffix, &GetCodec());
+    if (api != nullptr) {
+      channel.SetMessageHandler([api](const EncodableValue& message, const flutter::MessageReply<EncodableValue>& reply) {
+        try {
+          const auto& args = std::get<EncodableList>(message);
+          const auto& encodable_id_arg = args.at(0);
+          if (encodable_id_arg.IsNull()) {
+            reply(WrapError("id_arg unexpectedly null."));
+            return;
+          }
+          const auto& id_arg = std::get<std::string>(encodable_id_arg);
+          api->SelectServer(id_arg, [reply](std::optional<FlutterError>&& output) {
+            if (output.has_value()) {
+              reply(WrapError(output.value()));
+              return;
+            }
+            EncodableList wrapped;
+            wrapped.push_back(EncodableValue());
+            reply(EncodableValue(std::move(wrapped)));
+          });
+        } catch (const std::exception& exception) {
+          reply(WrapError(exception.what()));
+        }
+      });
+    } else {
+      channel.SetMessageHandler(nullptr);
+    }
+  }
+  {
+    BasicMessageChannel<> channel(binary_messenger, "dev.flutter.pigeon.simplevpn.TunnelHost.removeServer" + prepended_suffix, &GetCodec());
+    if (api != nullptr) {
+      channel.SetMessageHandler([api](const EncodableValue& message, const flutter::MessageReply<EncodableValue>& reply) {
+        try {
+          const auto& args = std::get<EncodableList>(message);
+          const auto& encodable_id_arg = args.at(0);
+          if (encodable_id_arg.IsNull()) {
+            reply(WrapError("id_arg unexpectedly null."));
+            return;
+          }
+          const auto& id_arg = std::get<std::string>(encodable_id_arg);
+          api->RemoveServer(id_arg, [reply](std::optional<FlutterError>&& output) {
+            if (output.has_value()) {
+              reply(WrapError(output.value()));
+              return;
+            }
+            EncodableList wrapped;
+            wrapped.push_back(EncodableValue());
+            reply(EncodableValue(std::move(wrapped)));
+          });
+        } catch (const std::exception& exception) {
+          reply(WrapError(exception.what()));
+        }
+      });
+    } else {
+      channel.SetMessageHandler(nullptr);
+    }
+  }
   {
     BasicMessageChannel<> channel(binary_messenger, "dev.flutter.pigeon.simplevpn.TunnelHost.login" + prepended_suffix, &GetCodec());
     if (api != nullptr) {
@@ -419,57 +697,6 @@ void TunnelHost::SetUp(
             }
             EncodableList wrapped;
             wrapped.push_back(CustomEncodableValue(std::move(output).TakeValue()));
-            reply(EncodableValue(std::move(wrapped)));
-          });
-        } catch (const std::exception& exception) {
-          reply(WrapError(exception.what()));
-        }
-      });
-    } else {
-      channel.SetMessageHandler(nullptr);
-    }
-  }
-  {
-    BasicMessageChannel<> channel(binary_messenger, "dev.flutter.pigeon.simplevpn.TunnelHost.hasBootstrap" + prepended_suffix, &GetCodec());
-    if (api != nullptr) {
-      channel.SetMessageHandler([api](const EncodableValue& message, const flutter::MessageReply<EncodableValue>& reply) {
-        try {
-          api->HasBootstrap([reply](ErrorOr<bool>&& output) {
-            if (output.has_error()) {
-              reply(WrapError(output.error()));
-              return;
-            }
-            EncodableList wrapped;
-            wrapped.push_back(EncodableValue(std::move(output).TakeValue()));
-            reply(EncodableValue(std::move(wrapped)));
-          });
-        } catch (const std::exception& exception) {
-          reply(WrapError(exception.what()));
-        }
-      });
-    } else {
-      channel.SetMessageHandler(nullptr);
-    }
-  }
-  {
-    BasicMessageChannel<> channel(binary_messenger, "dev.flutter.pigeon.simplevpn.TunnelHost.importBootstrap" + prepended_suffix, &GetCodec());
-    if (api != nullptr) {
-      channel.SetMessageHandler([api](const EncodableValue& message, const flutter::MessageReply<EncodableValue>& reply) {
-        try {
-          const auto& args = std::get<EncodableList>(message);
-          const auto& encodable_uri_arg = args.at(0);
-          if (encodable_uri_arg.IsNull()) {
-            reply(WrapError("uri_arg unexpectedly null."));
-            return;
-          }
-          const auto& uri_arg = std::get<std::string>(encodable_uri_arg);
-          api->ImportBootstrap(uri_arg, [reply](std::optional<FlutterError>&& output) {
-            if (output.has_value()) {
-              reply(WrapError(output.value()));
-              return;
-            }
-            EncodableList wrapped;
-            wrapped.push_back(EncodableValue());
             reply(EncodableValue(std::move(wrapped)));
           });
         } catch (const std::exception& exception) {

@@ -10,6 +10,8 @@ using nlohmann::json;
 using simplevpn::ErrorOr;
 using simplevpn::FlutterError;
 using simplevpn::ProbeResult;
+using simplevpn::SavedServer;
+using simplevpn::ServerList;
 using simplevpn::TunnelSettings;
 using simplevpn::TunnelState;
 using simplevpn::TunnelStatus;
@@ -37,6 +39,24 @@ TunnelStatus ParseStatus(const json& status) {
   if (const auto username = status.find("username");
       username != status.end() && username->is_string()) {
     parsed.set_username(username->get<std::string>());
+  }
+  return parsed;
+}
+
+ServerList ParseServers(const json& list) {
+  EncodableList servers;
+  for (const json& server : list.at("servers")) {
+    SavedServer parsed(server.value("id", ""), server.value("name", ""));
+    if (const auto username = server.find("username");
+        username != server.end() && username->is_string()) {
+      parsed.set_username(username->get<std::string>());
+    }
+    servers.push_back(flutter::CustomEncodableValue(parsed));
+  }
+  ServerList parsed(servers);
+  if (const auto selected = list.find("selected");
+      selected != list.end() && selected->is_string()) {
+    parsed.set_selected(selected->get<std::string>());
   }
   return parsed;
 }
@@ -93,6 +113,39 @@ ServiceTunnelHost::~ServiceTunnelHost() {
   simplevpn::TunnelHost::SetUp(messenger_, nullptr);
 }
 
+void ServiceTunnelHost::Servers(
+    std::function<void(ErrorOr<ServerList> reply)> result) {
+  client_.Call("servers", nullptr, Finish(std::move(result), ParseServers));
+}
+
+void ServiceTunnelHost::AddServer(
+    const std::string& uri,
+    std::function<void(ErrorOr<std::string> reply)> result) {
+  client_.Call("addServer", {{"uri", uri}},
+               Finish(std::move(result), [](const json& answer) {
+                 return answer.get<std::string>();
+               }));
+}
+
+void ServiceTunnelHost::RenameServer(
+    const std::string& id, const std::string& name,
+    std::function<void(std::optional<FlutterError> reply)> result) {
+  client_.Call("renameServer", {{"id", id}, {"name", name}},
+               Finish(std::move(result)));
+}
+
+void ServiceTunnelHost::SelectServer(
+    const std::string& id,
+    std::function<void(std::optional<FlutterError> reply)> result) {
+  client_.Call("selectServer", {{"id", id}}, Finish(std::move(result)));
+}
+
+void ServiceTunnelHost::RemoveServer(
+    const std::string& id,
+    std::function<void(std::optional<FlutterError> reply)> result) {
+  client_.Call("removeServer", {{"id", id}}, Finish(std::move(result)));
+}
+
 void ServiceTunnelHost::Login(
     const std::string& username, const std::string& password,
     const std::string& device_name, const std::string* replace_device,
@@ -125,20 +178,6 @@ void ServiceTunnelHost::Stop(
 void ServiceTunnelHost::Status(
     std::function<void(ErrorOr<TunnelStatus> reply)> result) {
   client_.Call("status", nullptr, Finish(std::move(result), ParseStatus));
-}
-
-void ServiceTunnelHost::HasBootstrap(
-    std::function<void(ErrorOr<bool> reply)> result) {
-  client_.Call("hasBootstrap", nullptr,
-               Finish(std::move(result), [](const json& answer) {
-                 return answer.get<bool>();
-               }));
-}
-
-void ServiceTunnelHost::ImportBootstrap(
-    const std::string& uri,
-    std::function<void(std::optional<FlutterError> reply)> result) {
-  client_.Call("importBootstrap", {{"uri", uri}}, Finish(std::move(result)));
 }
 
 void ServiceTunnelHost::RunProbe(

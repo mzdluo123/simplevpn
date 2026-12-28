@@ -13,8 +13,13 @@ interface ITunnelService {
     /** Returns null on success, else the core's error object. */
     String login(String username, String password, String deviceName, String replaceDevice);
     void logout();
-    boolean hasBootstrap();
-    boolean importBootstrap(String text);
+    /** {"selected": "<id>", "servers": [{"id": "…", "name": "…", "username": "…"}]} */
+    String servers();
+    /** Returns the ID, or null if the link is malformed. */
+    String addServer(String bootstrap);
+    void renameServer(String id, String name);
+    void selectServer(String id);
+    void removeServer(String id);
     String probe(int maxSeconds);
     String logs();
     boolean startOnBoot();

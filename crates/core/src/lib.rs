@@ -24,7 +24,7 @@ mod udp;
 
 pub use account::{DeviceInfo, LoginError, login};
 pub use dial::SocketHook;
-pub use engine::{Engine, EngineConfig, Platform};
+pub use engine::{Engine, EngineConfig, Platform, logout};
 pub use probe::ProbeResult;
 pub use profile::Profile;
 pub use stack::{DNS_ADDR, PacketSink};

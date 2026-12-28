@@ -203,6 +203,73 @@ data class TunnelSettings (
 
   override fun hashCode(): Int = toList().hashCode()
 }
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class SavedServer (
+  val id: String,
+  val name: String,
+  /** Null while this device is not signed in there. */
+  val username: String? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): SavedServer {
+      val id = pigeonVar_list[0] as String
+      val name = pigeonVar_list[1] as String
+      val username = pigeonVar_list[2] as String?
+      return SavedServer(id, name, username)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      id,
+      name,
+      username,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is SavedServer) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return TunnelApiPigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class ServerList (
+  val servers: List<SavedServer>,
+  /** ID of the server that everything else refers to. Null only while there is none. */
+  val selected: String? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): ServerList {
+      val servers = pigeonVar_list[0] as List<SavedServer>
+      val selected = pigeonVar_list[1] as String?
+      return ServerList(servers, selected)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      servers,
+      selected,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is ServerList) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return TunnelApiPigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
 private open class TunnelApiPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
@@ -226,6 +293,16 @@ private open class TunnelApiPigeonCodec : StandardMessageCodec() {
           TunnelSettings.fromList(it)
         }
       }
+      133.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          SavedServer.fromList(it)
+        }
+      }
+      134.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          ServerList.fromList(it)
+        }
+      }
       else -> super.readValueOfType(type, buffer)
     }
   }
@@ -247,6 +324,14 @@ private open class TunnelApiPigeonCodec : StandardMessageCodec() {
         stream.write(132)
         writeValue(stream, value.toList())
       }
+      is SavedServer -> {
+        stream.write(133)
+        writeValue(stream, value.toList())
+      }
+      is ServerList -> {
+        stream.write(134)
+        writeValue(stream, value.toList())
+      }
       else -> super.writeValue(stream, value)
     }
   }
@@ -260,16 +345,23 @@ private open class TunnelApiPigeonCodec : StandardMessageCodec() {
  * Generated interface from Pigeon that represents a handler of messages from Flutter.
  */
 interface TunnelHost {
+  fun servers(callback: (Result<ServerList>) -> Unit)
+  /**
+   * Saves the server of a bootstrap link or its JSON form and returns its ID, which is an old one
+   * if the same configuration is already saved. Only the first server is selected as well.
+   */
+  fun addServer(uri: String, callback: (Result<String>) -> Unit)
+  fun renameServer(id: String, name: String, callback: (Result<Unit>) -> Unit)
+  /** Moves a running tunnel to the server, or stops it if this device is not signed in there. */
+  fun selectServer(id: String, callback: (Result<Unit>) -> Unit)
+  /** Signs out there, if necessary, and forgets the server. Only the tunnel to this server stops. */
+  fun removeServer(id: String, callback: (Result<Unit>) -> Unit)
   /** Signs in. [replaceDevice] is the ID of a device to remove when the account is at its limit. */
   fun login(username: String, password: String, deviceName: String, replaceDevice: String?, callback: (Result<Unit>) -> Unit)
   fun logout(callback: (Result<Unit>) -> Unit)
   fun start(callback: (Result<Unit>) -> Unit)
   fun stop(callback: (Result<Unit>) -> Unit)
   fun status(callback: (Result<TunnelStatus>) -> Unit)
-  /** Whether a bootstrap configuration was imported. */
-  fun hasBootstrap(callback: (Result<Boolean>) -> Unit)
-  /** Imports a bootstrap link or its JSON form. */
-  fun importBootstrap(uri: String, callback: (Result<Unit>) -> Unit)
   /** Measures the idle timeout of the current network and reports it to the server. */
   fun runProbe(maxSeconds: Long, callback: (Result<List<ProbeResult>>) -> Unit)
   /** Recent log lines without keys, passwords, domains or addresses. */
@@ -288,6 +380,102 @@ interface TunnelHost {
     @JvmOverloads
     fun setUp(binaryMessenger: BinaryMessenger, api: TunnelHost?, messageChannelSuffix: String = "") {
       val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.simplevpn.TunnelHost.servers$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            api.servers{ result: Result<ServerList> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(TunnelApiPigeonUtils.wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(TunnelApiPigeonUtils.wrapResult(data))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.simplevpn.TunnelHost.addServer$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val uriArg = args[0] as String
+            api.addServer(uriArg) { result: Result<String> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(TunnelApiPigeonUtils.wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(TunnelApiPigeonUtils.wrapResult(data))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.simplevpn.TunnelHost.renameServer$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val idArg = args[0] as String
+            val nameArg = args[1] as String
+            api.renameServer(idArg, nameArg) { result: Result<Unit> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(TunnelApiPigeonUtils.wrapError(error))
+              } else {
+                reply.reply(TunnelApiPigeonUtils.wrapResult(null))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.simplevpn.TunnelHost.selectServer$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val idArg = args[0] as String
+            api.selectServer(idArg) { result: Result<Unit> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(TunnelApiPigeonUtils.wrapError(error))
+              } else {
+                reply.reply(TunnelApiPigeonUtils.wrapResult(null))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.simplevpn.TunnelHost.removeServer$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val idArg = args[0] as String
+            api.removeServer(idArg) { result: Result<Unit> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(TunnelApiPigeonUtils.wrapError(error))
+              } else {
+                reply.reply(TunnelApiPigeonUtils.wrapResult(null))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
       run {
         val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.simplevpn.TunnelHost.login$separatedMessageChannelSuffix", codec)
         if (api != null) {
@@ -372,43 +560,6 @@ interface TunnelHost {
               } else {
                 val data = result.getOrNull()
                 reply.reply(TunnelApiPigeonUtils.wrapResult(data))
-              }
-            }
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.simplevpn.TunnelHost.hasBootstrap$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { _, reply ->
-            api.hasBootstrap{ result: Result<Boolean> ->
-              val error = result.exceptionOrNull()
-              if (error != null) {
-                reply.reply(TunnelApiPigeonUtils.wrapError(error))
-              } else {
-                val data = result.getOrNull()
-                reply.reply(TunnelApiPigeonUtils.wrapResult(data))
-              }
-            }
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.simplevpn.TunnelHost.importBootstrap$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { message, reply ->
-            val args = message as List<Any?>
-            val uriArg = args[0] as String
-            api.importBootstrap(uriArg) { result: Result<Unit> ->
-              val error = result.exceptionOrNull()
-              if (error != null) {
-                reply.reply(TunnelApiPigeonUtils.wrapError(error))
-              } else {
-                reply.reply(TunnelApiPigeonUtils.wrapResult(null))
               }
             }
           }

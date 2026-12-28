@@ -9,49 +9,131 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** [bootstrap] is the core's JSON form. */
+data class Server(val id: String, val name: String, val bootstrap: String)
+
+/** [selected] is the ID of the server that the tunnel uses, and null only while there is none. */
+data class Servers(val selected: String?, val all: List<Server>) {
+    fun find(id: String): Server = requireNotNull(all.find { it.id == id }) { "unknown server" }
+}
 
 /** Files of the tunnel process. The directory never takes part in backups. */
 class Store(context: Context) {
     private val directory = context.noBackupFilesDir
-    private val profileFile = AtomicFile(File(directory, "profile.bin"))
-    private val bootstrapFile = AtomicFile(File(directory, "bootstrap.json"))
+    private val serversFile = AtomicFile(File(directory, "servers.json"))
     private val settings = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
-    /** Contains the device's private key, so it is encrypted with a key that cannot leave the device. */
-    var profile: String?
-        @Synchronized get() {
-            val data = read(profileFile) ?: return null
-            return try {
-                val cipher = Cipher.getInstance(TRANSFORMATION)
-                cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data, 0, IV_LENGTH))
-                String(cipher.doFinal(data, IV_LENGTH, data.size - IV_LENGTH))
-            } catch (err: GeneralSecurityException) {
-                // The key is gone, for example after a restore. Only a new sign-in helps.
-                Log.w(TAG, "stored profile is unreadable: ${err.javaClass.simpleName}")
-                profileFile.delete()
-                null
-            }
+    val servers: Servers
+        @Synchronized
+        get() {
+            val saved = JSONObject(String(read(serversFile) ?: return adoptSingleServer()))
+            val all = saved.getJSONArray("servers")
+            return Servers(
+                if (saved.isNull("selected")) null else saved.getString("selected"),
+                List(all.length()) { index ->
+                    val server = all.getJSONObject(index)
+                    Server(server.getString("id"), server.getString("name"), server.getString("bootstrap"))
+                },
+            )
         }
 
-        @Synchronized set(value) {
-            if (value == null) {
-                profileFile.delete()
-                KeyStore.getInstance(KEYSTORE).apply { load(null) }.deleteEntry(KEY_ALIAS)
-                return
-            }
+    /** Returns the ID of the new server, or of the old one with the same [bootstrap]. */
+    @Synchronized
+    fun addServer(bootstrap: String): String {
+        val servers = servers
+        servers.all.find { it.bootstrap == bootstrap }?.let { return it.id }
+        val server = Server(UUID.randomUUID().toString(), defaultName(bootstrap), bootstrap)
+        save(Servers(servers.selected ?: server.id, servers.all + server))
+        return server.id
+    }
+
+    @Synchronized
+    fun renameServer(id: String, name: String) {
+        val servers = servers
+        val server = servers.find(id)
+        save(servers.copy(all = servers.all.map { if (it == server) it.copy(name = name) else it }))
+    }
+
+    @Synchronized
+    fun selectServer(id: String) {
+        val servers = servers
+        save(servers.copy(selected = servers.find(id).id))
+    }
+
+    /** Also deletes its profile. If it was selected, the first of the others takes its place. */
+    @Synchronized
+    fun removeServer(id: String) {
+        val servers = servers
+        val rest = servers.all - servers.find(id)
+        deleteProfile(id)
+        save(Servers(servers.selected.takeIf { it != id } ?: rest.firstOrNull()?.id, rest))
+    }
+
+    private fun save(servers: Servers) {
+        val all = JSONArray()
+        for ((id, name, bootstrap) in servers.all) {
+            all.put(JSONObject().put("id", id).put("name", name).put("bootstrap", bootstrap))
+        }
+        write(serversFile, JSONObject().putOpt("selected", servers.selected).put("servers", all).toString().toByteArray())
+    }
+
+    /** Versions that knew only one server kept its profile where the ID "profile" leads. */
+    private fun adoptSingleServer(): Servers {
+        val file = AtomicFile(File(directory, "bootstrap.json"))
+        val bootstrap = String(read(file) ?: return Servers(null, emptyList()))
+        val servers = Servers("profile", listOf(Server("profile", defaultName(bootstrap), bootstrap)))
+        save(servers)
+        file.delete()
+        return servers
+    }
+
+    private fun defaultName(bootstrap: String) =
+        JSONObject(bootstrap).getJSONArray("endpoints").getJSONObject(0).getString("host")
+
+    /**
+     * What a sign-in to the server [id] left behind; null if there is none. Contains the device's
+     * private key, so it is encrypted with a key that cannot leave the device.
+     */
+    @Synchronized
+    fun profile(id: String): String? {
+        val file = profileFile(id)
+        val data = read(file) ?: return null
+        return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, key())
-            check(cipher.iv.size == IV_LENGTH)
-            write(profileFile, cipher.iv + cipher.doFinal(value.toByteArray()))
+            cipher.init(Cipher.DECRYPT_MODE, key(id), GCMParameterSpec(128, data, 0, IV_LENGTH))
+            String(cipher.doFinal(data, IV_LENGTH, data.size - IV_LENGTH))
+        } catch (err: GeneralSecurityException) {
+            // The key is gone, for example after a restore. Only a new sign-in helps.
+            Log.w(TAG, "stored profile is unreadable: ${err.javaClass.simpleName}")
+            file.delete()
+            null
         }
+    }
 
-    var bootstrap: String?
-        get() = read(bootstrapFile)?.let { String(it) }
-        set(value) = write(bootstrapFile, checkNotNull(value).toByteArray())
+    @Synchronized
+    fun saveProfile(id: String, profile: String) {
+        servers.find(id)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key(id))
+        check(cipher.iv.size == IV_LENGTH)
+        write(profileFile(id), cipher.iv + cipher.doFinal(profile.toByteArray()))
+    }
+
+    @Synchronized
+    fun deleteProfile(id: String) {
+        profileFile(id).delete()
+        KeyStore.getInstance(KEYSTORE).apply { load(null) }.deleteEntry(id)
+    }
+
+    private fun profileFile(id: String) = AtomicFile(File(directory, "$id.bin"))
 
     var startOnBoot: Boolean
         get() = settings.getBoolean("start_on_boot", false)
@@ -84,12 +166,13 @@ class Store(context: Context) {
         }
     }
 
-    private fun key(): SecretKey {
+    /** The key of the server [id], whose name in the key store is the ID. */
+    private fun key(id: String): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as SecretKey?)?.let { return it }
+        (keyStore.getKey(id, null) as SecretKey?)?.let { return it }
         val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         val spec =
-            KeyGenParameterSpec.Builder(KEY_ALIAS, purposes)
+            KeyGenParameterSpec.Builder(id, purposes)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
@@ -103,7 +186,6 @@ class Store(context: Context) {
     private companion object {
         const val TAG = "SimpleVPN"
         const val KEYSTORE = "AndroidKeyStore"
-        const val KEY_ALIAS = "profile"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val IV_LENGTH = 12
     }

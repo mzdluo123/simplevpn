@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 use tunnel_core::{
     DeviceInfo, Engine, EngineConfig, ErrorCode, LoginError, PacketSink, Platform, Profile, SocketHook, Status,
-    fd::FdDevice, logbuf, login,
+    account, fd::FdDevice, logbuf,
 };
 use tunnel_proto::{Bootstrap, Network};
 use zeroize::Zeroizing;
@@ -55,6 +55,19 @@ fn default_mtu() -> u16 {
     8500
 }
 
+impl StartConfig {
+    fn parse(json: &str) -> Result<Self, ErrorCode> {
+        serde_json::from_str(json).map_err(|_| ErrorCode::NotSignedIn)
+    }
+}
+
+impl From<StartConfig> for EngineConfig {
+    fn from(config: StartConfig) -> Self {
+        let StartConfig { profile, app_version, mtu, low_memory } = config;
+        Self { profile, app_version, mtu, low_memory }
+    }
+}
+
 struct Running {
     engine: Arc<Engine>,
     device: Arc<FdDevice>,
@@ -82,7 +95,8 @@ fn socket_hook(host: Arc<dyn Host>) -> SocketHook {
 /// `sink` receives packets for the applications; without one, `attach_fd` provides the way.
 pub fn start(config: &str, host: Arc<dyn Host>, sink: Option<PacketSink>) -> Result<(), ErrorCode> {
     logbuf::install();
-    let config: StartConfig = serde_json::from_str(config).map_err(|_| ErrorCode::NotSignedIn)?;
+    let config = StartConfig::parse(config)?;
+    let mtu = config.mtu;
     stop();
     // One thread is fast enough. With more, they spend much of their time waking each other, and
     // keep a second core awake.
@@ -96,17 +110,10 @@ pub fn start(config: &str, host: Arc<dyn Host>, sink: Option<PacketSink>) -> Res
     let device = FdDevice::new();
     let engine = {
         let _guard = runtime.enter();
-        let mtu = config.mtu;
-        let config = EngineConfig {
-            profile: config.profile,
-            app_version: config.app_version,
-            mtu,
-            low_memory: config.low_memory,
-        };
         let hook = socket_hook(host.clone());
-        Engine::start(config, Arc::new(HostPlatform(host)), hook, sink.unwrap_or_else(|| device.sink()))?
+        Engine::start(config.into(), Arc::new(HostPlatform(host)), hook, sink.unwrap_or_else(|| device.sink()))?
     };
-    *RUNNING.lock().unwrap() = Some(Running { engine, device, mtu: config.mtu, runtime });
+    *RUNNING.lock().unwrap() = Some(Running { engine, device, mtu, runtime });
     Ok(())
 }
 
@@ -167,7 +174,8 @@ pub fn sign_in(
     let run = || -> Result<Profile, LoginError> {
         let bootstrap = Bootstrap::parse(bootstrap).map_err(|_| ErrorCode::BadBootstrap)?;
         let device: DeviceInfo = serde_json::from_str(device).map_err(|_| ErrorCode::Internal)?;
-        blocking_runtime()?.block_on(login(bootstrap, username.to_owned(), password, device, socket_hook(host)))
+        let hook = socket_hook(host);
+        blocking_runtime()?.block_on(account::login(bootstrap, username.to_owned(), password, device, hook))
     };
     let result: Value = match run() {
         Ok(profile) => json!({ "profile": profile }),
@@ -176,28 +184,21 @@ pub fn sign_in(
     result.to_string()
 }
 
-struct Silent(Arc<dyn Host>);
-
-impl Host for Silent {
-    fn on_event(&self, _: Event<'_>) {}
-
-    fn protect(&self, fd: i32) -> bool {
-        self.0.protect(fd)
-    }
-}
-
-/// Removes this device on the server. `config` is the one for `start` and is only used while no
-/// tunnel is running. Blocks for up to ten seconds; the caller deletes its copy either way.
+/// Removes the device of `config`, which is the one for `start`, on its server. Stops the tunnel if
+/// it belongs to that device, and leaves the tunnel to another server alone. Blocks for up to ten
+/// seconds; the caller deletes its copy either way.
 pub fn logout(config: &str, host: Arc<dyn Host>) -> Result<(), ErrorCode> {
-    let temporary = engine().is_none();
-    if temporary {
-        start(config, Arc::new(Silent(host)), Some(Arc::new(|_| {})))?;
+    logbuf::install();
+    let config = StartConfig::parse(config)?;
+    match engine() {
+        Some((engine, runtime)) if engine.profile().is_same_device(&config.profile) => {
+            let result = runtime.block_on(engine.logout());
+            drop(engine);
+            stop();
+            result
+        }
+        _ => blocking_runtime()?.block_on(tunnel_core::logout(config.into(), socket_hook(host))),
     }
-    let (engine, runtime) = engine().ok_or(ErrorCode::Internal)?;
-    let result = runtime.block_on(engine.logout());
-    drop(engine);
-    stop();
-    result
 }
 
 /// Returns a JSON array, or an error object as `sign_in` does. Blocks for up to `max_seconds`
@@ -217,4 +218,71 @@ pub fn probe(max_seconds: u16) -> String {
 /// Checks a scanned or pasted bootstrap link and returns it as JSON for storage.
 pub fn parse_bootstrap(text: &str) -> Option<String> {
     serde_json::to_string(&Bootstrap::parse(text).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicU32, Ordering},
+        thread,
+    };
+
+    use super::*;
+
+    struct NoHost;
+
+    impl Host for NoHost {
+        fn on_event(&self, _: Event<'_>) {}
+
+        fn protect(&self, _: i32) -> bool {
+            true
+        }
+    }
+
+    /// A server that knows no device, which the core takes for a removed one. Returns the
+    /// configuration of a device that is signed in there, and counts its connections.
+    fn forgetful_server(key: u8) -> (String, Arc<AtomicU32>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicU32::new(0));
+        let connections = count.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                connections.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let key = tunnel_proto::config::encode_key(&[key; 32]);
+        let endpoints = json!([{
+            "address": "127.0.0.1", "port": port, "host": "a.example", "path": "/t", "server_public_key": key,
+        }]);
+        let profile = json!({
+            "username": "alice",
+            "device_id": "d1",
+            "private_key": key,
+            "config": { "version": 1, "endpoints": endpoints },
+            "bootstrap": { "endpoints": endpoints },
+        });
+        (json!({ "profile": profile, "app_version": "1.0.0" }).to_string(), count)
+    }
+
+    #[test]
+    fn signing_out_of_another_server_keeps_the_tunnel() {
+        let (first, _) = forgetful_server(7);
+        let (second, contacted) = forgetful_server(9);
+        start(&first, Arc::new(NoHost), None).unwrap();
+
+        assert_eq!(logout(&second, Arc::new(NoHost)), Ok(()));
+        assert!(contacted.load(Ordering::SeqCst) > 0, "the request went to the wrong server");
+        assert!(status().is_some(), "the tunnel was stopped");
+
+        let before = contacted.load(Ordering::SeqCst);
+        assert_eq!(logout(&first, Arc::new(NoHost)), Ok(()));
+        assert!(status().is_none(), "the tunnel outlived its device");
+        assert_eq!(contacted.load(Ordering::SeqCst), before);
+    }
 }

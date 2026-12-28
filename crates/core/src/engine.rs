@@ -301,6 +301,24 @@ impl Engine {
     }
 }
 
+/// For an engine without a tunnel.
+struct Unattended;
+
+impl Platform for Unattended {
+    fn on_status(&self, _: Status) {}
+
+    fn save_profile(&self, _: &Profile) {}
+}
+
+/// Asks the server to remove a device whose tunnel is not running. Independent of all other
+/// engines. Must be called inside a Tokio runtime. The caller deletes the profile either way.
+pub async fn logout(config: EngineConfig, hook: SocketHook) -> Result<(), ErrorCode> {
+    let engine = Engine::start(config, Arc::new(Unattended), hook, Arc::new(|_| {}))?;
+    let result = engine.logout().await;
+    engine.stop();
+    result
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         self.stop();
