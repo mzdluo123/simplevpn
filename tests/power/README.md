@@ -1,6 +1,6 @@
 # QEMU 移动网络功耗实验室
 
-用真实 Linux TCP/IP、TUN、`tunnel-cli` 和 `tunnel-server` 产生流量，再离线回放包时间线。适合回答「保活是否产生了本可避免的独立网络活动」，不能测量手机电池。见[论文参数、校准方法与新对照实验](CALIBRATION.md)和[早期合成负载结果](RESULTS.md)。
+用真实 Linux TCP/IP、TUN、`tunnel-cli` 和 `tunnel-server` 产生流量，再离线回放包时间线。适合回答「保活是否产生了本可避免的独立网络活动」，不能测量手机电池。见[多连接下行保活优化](DOWNLINK.md)、[论文参数和单连接对照实验](CALIBRATION.md)及[早期合成负载结果](RESULTS.md)。
 
 ## 在 Debian 13 amd64 上运行
 

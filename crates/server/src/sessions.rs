@@ -83,7 +83,7 @@ impl Hooks for ServerHooks<'_> {
     }
 
     fn on_send(&mut self, _data: usize) -> io::Result<()> {
-        self.0.touch();
+        self.0.on_download();
         Ok(())
     }
 

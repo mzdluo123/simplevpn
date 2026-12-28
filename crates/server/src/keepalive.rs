@@ -72,6 +72,46 @@ impl Member {
         self.slot.last_activity.store(self.keepalive.now(), Ordering::Relaxed);
     }
 
+    /// A notification wakes the phone even when the application sends nothing back.
+    /// Only move the group if all other streams are quiet push streams near their deadline.
+    pub(crate) fn on_download(&self) {
+        if !self.slot.keep {
+            return self.touch();
+        }
+        let clock = &self.keepalive;
+        let now = clock.now();
+        let previous = self.slot.last_activity.load(Ordering::Relaxed);
+        self.slot.last_activity.store(now, Ordering::Relaxed);
+        // Check only the first chunk after a gap, not every read in a bulk transfer.
+        if now.saturating_sub(previous) < JUST_ACTIVE_MS {
+            return;
+        }
+        let interval = clock.interval_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(clock.last_tick.load(Ordering::Relaxed)) * 2 < interval {
+            return;
+        }
+        let group = clock.group.lock().unwrap();
+        let count = group.slots.len() as u64;
+        if count < 2 {
+            return;
+        }
+        // We send N-1 pings instead of N. Waiting at least (N-1)/N of the interval
+        // bounds the ping rate by that of an idle group, even with periodic notifications.
+        let minimum = interval - interval / count;
+        if now.saturating_sub(clock.last_tick.load(Ordering::Relaxed)) < minimum {
+            return;
+        }
+        for (&id, slot) in &group.slots {
+            if id == self.id {
+                continue;
+            }
+            if !slot.keep || now.saturating_sub(slot.last_activity.load(Ordering::Relaxed)) < minimum {
+                return;
+            }
+        }
+        clock.tick(&group);
+    }
+
     /// Data from the device means its radio is awake. If at least half the interval has passed,
     /// pinging now replaces a wake-up later.
     pub fn on_device_data(&self) {
@@ -242,6 +282,60 @@ mod tests {
         b.touch();
         assert!(matches!(next(&a).await, Command::Ping));
         assert_eq!(start.elapsed().as_secs(), 92);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn downlink_shares_a_wakeup_with_quiet_push_streams() {
+        let clock = Keepalive::new();
+        let notified = clock.join(true, INTERVAL);
+        let quiet = clock.join(true, INTERVAL);
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        notified.on_download();
+        assert!(tokio::time::timeout(Duration::ZERO, next(&quiet)).await.is_err());
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        notified.on_download();
+        assert!(matches!(tokio::time::timeout(Duration::ZERO, next(&quiet)).await, Ok(Command::Ping)));
+        assert!(tokio::time::timeout(Duration::ZERO, next(&notified)).await.is_err());
+        // The original deadline must not wake either stream again.
+        assert!(matches!(tokio::join!(next(&notified), next(&quiet)), (Command::Ping, Command::Ping)));
+        assert_eq!(start.elapsed().as_secs(), 70);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn larger_groups_wait_longer_before_pulling_pings_forward() {
+        let clock = Keepalive::new();
+        let group: Vec<_> = (0..5).map(|_| clock.join(true, INTERVAL)).collect();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        group[0].on_download();
+        assert!(tokio::time::timeout(Duration::ZERO, next(&group[1])).await.is_err());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        group[0].on_download();
+        for peer in &group[1..] {
+            assert!(matches!(tokio::time::timeout(Duration::ZERO, next(peer)).await, Ok(Command::Ping)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn downlink_leaves_mixed_groups_and_recent_peers_on_schedule() {
+        for keep in [false, true] {
+            let clock = Keepalive::new();
+            let notified = clock.join(true, INTERVAL);
+            let quiet = clock.join(true, INTERVAL);
+            let other = clock.join(keep, INTERVAL);
+            let start = Instant::now();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            if keep {
+                other.touch();
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            notified.on_download();
+            assert!(matches!(next(&quiet).await, Command::Ping));
+            assert_eq!(start.elapsed().as_secs(), 40);
+            if !keep {
+                assert!(matches!(next(&other).await, Command::Abort));
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
