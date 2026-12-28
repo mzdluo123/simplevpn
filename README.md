@@ -1,6 +1,6 @@
 # SimpleVPN
 
-一套省电优先的隧道 VPN：Android、iOS、macOS、Windows 客户端，Linux 和 macOS 的命令行客户端，加一个 Linux 服务器。界面用 Flutter，核心和服务器用 Rust。
+一套省电优先的隧道 VPN：Android、iOS、macOS、Windows 客户端，Linux、macOS 和 Windows 的命令行客户端，加一个 Linux 服务器。界面用 Flutter，核心和服务器用 Rust。
 
 它为这样的网络设计：只放行 TCP，中间盒要求 HTTP Upgrade。设备的全部流量都进隧道，用户只需要用户名和密码。
 
@@ -187,6 +187,28 @@ scripts\build-windows.ps1 [-CertificateThumbprint <指纹>]
 
 需要 Mac 和付费的 Apple 开发者账号。签名、分发和首次编译要检查的事项见 [app/apple/README.md](app/apple/README.md)。
 
+### 命令行（Windows x64）
+
+安装包中包含 `tunnel-cli.exe`。也可以只用 Rust（MSVC）和 Visual Studio C++ 工具构建独立版，不需要 Flutter、图形客户端或后台服务：
+
+```powershell
+.\scripts\build-windows.ps1 -CliOnly
+```
+
+把 `dist\windows\cli` 中的文件一起放到只有管理员可写的受信任目录（例如 `C:\Program Files\SimpleVPN-CLI`）。程序从自身目录加载 `wintun.dll`。在同一 Windows 账户下使用 PowerShell，`up` 需要以管理员身份运行：
+
+```powershell
+$cli = 'C:\Program Files\SimpleVPN-CLI\tunnel-cli.exe'
+$profile = "$env:LOCALAPPDATA\SimpleVPN-CLI.dat"
+& $cli --profile $profile login --bootstrap '<引导链接>' --user alice
+& $cli --profile $profile up      # 按 Ctrl-C 断开
+& $cli --profile $profile logout  # 注销设备并删除本地配置
+```
+
+- 默认配置是当前目录下的 `profile.dat`，由 Windows DPAPI 按当前账户加密，与图形客户端的登录信息独立。
+- `up` 与图形客户端共用同一个虚拟网卡，连接前请先断开另一端。防火墙会阻止其他应用绕过隧道访问外网和局域网。
+- 自动跟随网络变化。可用 `--interface 'Wi-Fi'` 指定网卡别名，或用 `--nameserver 192.168.1.1:53` 指定解析服务器入口域名的 DNS。
+
 ### 命令行（Linux 和 macOS）
 
 只需要 Rust。macOS 上不需要 Apple 开发者账号和签名，因为 root 可以直接创建 `utun` 接口：
@@ -219,7 +241,7 @@ sudo ./tunnel-cli up                                     # 全部流量进隧道
 | `crates/ffi` | [C 接口](crates/ffi/include/tunnel.h)和 Android JNI |
 | `crates/winsvc` | Windows 系统服务 |
 | `crates/server` | Linux 服务器和管理命令 |
-| `crates/cli` | Linux 和 macOS 的命令行客户端，也用来测试核心 |
+| `crates/cli` | Linux、macOS 和 Windows 的命令行客户端，也用来测试核心 |
 | `vendor/ipstack` | 带 RST 补丁的 ipstack，改动见 [PATCH.md](vendor/ipstack/PATCH.md) |
 | `app` | Flutter 界面和各平台的系统层 |
 | `deploy`、`installer`、`scripts` | 部署文件、Windows 安装程序、构建脚本 |

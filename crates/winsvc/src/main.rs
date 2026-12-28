@@ -2,27 +2,8 @@
 //! to it over a named pipe, so the tunnel outlives the window.
 
 #[cfg(windows)]
-mod device;
-#[cfg(windows)]
-mod firewall;
-#[cfg(windows)]
-mod host;
-#[cfg(windows)]
-mod pipe;
-#[cfg(windows)]
-mod service;
-#[cfg(windows)]
-mod storage;
-#[cfg(windows)]
-mod tunnel;
-#[cfg(windows)]
-mod uplink;
-#[cfg(windows)]
-mod win;
-
-#[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    service::main()
+    tunnel_winsvc::service_main()
 }
 
 #[cfg(not(windows))]

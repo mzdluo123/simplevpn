@@ -1,10 +1,13 @@
 <#
 .SYNOPSIS
-Builds the Windows app, the service and, if Inno Setup is installed, the installer.
+Builds the Windows CLI, app, service and, if Inno Setup is installed, the installer.
 
 .DESCRIPTION
 Needs Rust (MSVC), Flutter and Visual Studio's C++ tools, but no administrator rights. The
 results are placed in dist\windows.
+
+.PARAMETER CliOnly
+Builds just the standalone CLI with Wintun. Does not need Flutter or Inno Setup.
 
 .PARAMETER CertificateThumbprint
 Signs the executables and the installer with this certificate of the current user or computer.
@@ -12,7 +15,8 @@ Signs the executables and the installer with this certificate of the current use
 [CmdletBinding()]
 param(
     [string]$CertificateThumbprint,
-    [string]$TimestampUrl = 'http://timestamp.digicert.com'
+    [string]$TimestampUrl = 'http://timestamp.digicert.com',
+    [switch]$CliOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,11 +28,11 @@ $WintunSha256 = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef5
 $Target = 'x86_64-pc-windows-msvc'
 
 $Root = Split-Path -Parent $PSScriptRoot
-if ($Root.StartsWith('\\')) {
+if (-not $CliOnly -and $Root.StartsWith('\\')) {
     throw 'Flutter cannot build on a network path such as \\wsl$. Copy the repository to a local drive.'
 }
 $Dist = Join-Path $Root 'dist\windows'
-$Stage = Join-Path $Dist 'stage'
+$Stage = if ($CliOnly) { Join-Path $Dist 'cli' } else { Join-Path $Dist 'stage' }
 
 function Invoke-Tool([string]$Tool, [string[]]$Arguments) {
     & $Tool @Arguments
@@ -79,22 +83,25 @@ $cargoToml = Get-Content -Raw (Join-Path $Root 'Cargo.toml')
 if ($cargoToml -notmatch '(?m)^version = "([0-9.]+)"') { throw 'no version in Cargo.toml' }
 $Version = $Matches[1]
 
-if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+if (-not $CliOnly -and (Test-Path $Stage)) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force $Stage | Out-Null
 
-Write-Host '== Service'
+Write-Host '== Rust'
+$packages = @('-p', 'tunnel-cli')
+if (-not $CliOnly) { $packages += @('-p', 'tunnel-winsvc') }
 $oldFlags = $env:RUSTFLAGS
 # The service must not depend on an installed C++ runtime.
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
 try {
     Push-Location $Root
-    Invoke-Tool 'cargo' @('build', '--release', '--locked', '-p', 'tunnel-winsvc', '--target', $Target)
+    Invoke-Tool 'cargo' (@('build', '--release', '--locked', '--target', $Target) + $packages)
 } finally {
     Pop-Location
     $env:RUSTFLAGS = $oldFlags
 }
 $cargoTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
-Copy-Item (Join-Path $cargoTarget "$Target\release\tunnel-service.exe") $Stage
+Copy-Item (Join-Path $cargoTarget "$Target\release\tunnel-cli.exe") $Stage
+if (-not $CliOnly) { Copy-Item (Join-Path $cargoTarget "$Target\release\tunnel-service.exe") $Stage }
 
 Write-Host '== Wintun'
 $zip = Join-Path $cargoTarget "wintun-$WintunVersion.zip"
@@ -111,21 +118,30 @@ Expand-Archive -Force $zip $wintun
 Copy-Item (Join-Path $wintun 'wintun\bin\amd64\wintun.dll') $Stage
 Copy-Item (Join-Path $wintun 'wintun\LICENSE.txt') (Join-Path $Stage 'wintun-license.txt')
 
-Write-Host '== App'
-try {
-    Push-Location (Join-Path $Root 'app')
-    Build-App
-} finally {
-    Pop-Location
+$executables = @('tunnel-cli.exe')
+if (-not $CliOnly) {
+    Write-Host '== App'
+    try {
+        Push-Location (Join-Path $Root 'app')
+        Build-App
+    } finally {
+        Pop-Location
+    }
+    Copy-Item -Recurse (Join-Path $Root 'app\build\windows\x64\runner\Release\*') $Stage
+    $executables += @('SimpleVPN.exe', 'tunnel-service.exe')
 }
-Copy-Item -Recurse (Join-Path $Root 'app\build\windows\x64\runner\Release\*') $Stage
 
 if ($CertificateThumbprint) {
     Write-Host '== Signing'
     $signTool = Find-SignTool
     $signArguments = @('sign', '/sha1', $CertificateThumbprint, '/fd', 'sha256', '/tr', $TimestampUrl, '/td', 'sha256')
-    $ours = 'SimpleVPN.exe', 'tunnel-service.exe' | ForEach-Object { Join-Path $Stage $_ }
+    $ours = $executables | ForEach-Object { Join-Path $Stage $_ }
     Invoke-Tool $signTool ($signArguments + $ours)
+}
+
+if ($CliOnly) {
+    Write-Host "Done: $Stage\tunnel-cli.exe"
+    return
 }
 
 $inno = Find-InnoSetup

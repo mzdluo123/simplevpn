@@ -2,6 +2,7 @@
 
 use std::{
     io,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -17,7 +18,7 @@ use tunnel_core::{Engine, EngineConfig, ErrorCode, Platform, Profile, Status};
 use crate::{
     device::{Device, MTU},
     storage::Storage,
-    uplink::{Tracker, Watch},
+    uplink::{Interface, Tracker, Watch},
 };
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -26,26 +27,42 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Receives the engine's events.
-struct Listener {
+struct ServicePlatform {
     /// ID of the server that the tunnel leads to.
     server: String,
     storage: Arc<Storage>,
     events: broadcast::Sender<Status>,
-    /// Cleared when the tunnel stops, so that a late update cannot restore a deleted profile.
-    may_save: Mutex<bool>,
 }
 
-impl Platform for Listener {
+impl Platform for ServicePlatform {
     fn on_status(&self, status: Status) {
         // Fails only while no interface is connected.
         let _ = self.events.send(status);
     }
 
     fn save_profile(&self, profile: &Profile) {
+        if let Err(err) = self.storage.save_profile(&self.server, profile) {
+            log::error!("saving the profile: {err}");
+        }
+    }
+}
+
+struct Listener {
+    platform: Box<dyn Platform>,
+    /// Cleared when the tunnel stops, so that a late update cannot restore a deleted profile.
+    may_save: Mutex<bool>,
+}
+
+impl Platform for Listener {
+    fn on_status(&self, status: Status) {
+        self.platform.on_status(status);
+    }
+
+    fn save_profile(&self, profile: &Profile) {
         block_in_place(|| {
             let may_save = self.may_save.lock().unwrap();
-            if *may_save && let Err(err) = self.storage.save_profile(&self.server, profile) {
-                log::error!("saving the profile: {err}");
+            if *may_save {
+                self.platform.save_profile(profile);
             }
         });
     }
@@ -79,7 +96,7 @@ pub struct Tunnel {
 impl Tunnel {
     /// Starts the engine on an open device. Must be called inside the runtime. `lost` fires if
     /// the interface fails later on.
-    pub fn start(
+    pub(crate) fn start(
         server: String,
         profile: Profile,
         device: Device,
@@ -87,16 +104,29 @@ impl Tunnel {
         events: broadcast::Sender<Status>,
         lost: oneshot::Sender<()>,
     ) -> Result<Self, ErrorCode> {
+        let platform = Box::new(ServicePlatform { server, storage, events });
+        let config = EngineConfig { profile, app_version: APP_VERSION.into(), mtu: MTU, low_memory: false };
+        Self::attach(config, platform, device, lost, None, None)
+    }
+
+    /// Attach the engine and packet reader. Call `set_power` to announce the initial network.
+    pub fn attach(
+        config: EngineConfig,
+        platform: Box<dyn Platform>,
+        device: Device,
+        lost: oneshot::Sender<()>,
+        interface: Option<Interface>,
+        nameserver: Option<SocketAddr>,
+    ) -> Result<Self, ErrorCode> {
         let internal = |err: io::Error| {
             log::error!("starting the tunnel: {err}");
             ErrorCode::Internal
         };
         let changed = Arc::new(Notify::new());
         let watch = Watch::new(changed).map_err(internal)?;
-        let tracker = Tracker::new(device.luid());
-        let listener = Arc::new(Listener { server, storage, events, may_save: Mutex::new(true) });
-        let config = EngineConfig { profile, app_version: APP_VERSION.into(), mtu: MTU, low_memory: false };
-        let engine = Engine::start(config, listener.clone(), tracker.outside(), device.sink())?;
+        let tracker = Tracker::new(device.luid(), interface);
+        let listener = Arc::new(Listener { platform, may_save: Mutex::new(true) });
+        let engine = Engine::start(config, listener.clone(), tracker.outside(nameserver), device.sink())?;
 
         let read = device.reader(engine.clone(), Handle::current());
         let reader = thread::Builder::new().name("wintun".into()).spawn(move || {

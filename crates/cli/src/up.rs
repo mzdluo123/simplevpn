@@ -7,10 +7,10 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::Notify,
 };
-use tunnel_core::{Engine, EngineConfig, Platform, Profile, Status, TunnelState, fd::FdDevice};
+use tunnel_core::{Engine, EngineConfig, fd::FdDevice};
 
 use crate::{
-    client::{Error, Terminal},
+    client::{Error, Listener, Terminal},
     system::{self, MTU, System, Watch},
     uplink::Tracker,
 };
@@ -26,25 +26,6 @@ pub fn tool(name: &str, args: &[&str]) -> io::Result<()> {
     }
     let message = String::from_utf8_lossy(&output.stderr);
     Err(io::Error::other(format!("{name} {}: {}", args.join(" "), message.trim())))
-}
-
-/// Notices when the server no longer accepts this device.
-struct Listener {
-    terminal: Terminal,
-    failed: Arc<Notify>,
-}
-
-impl Platform for Listener {
-    fn on_status(&self, status: Status) {
-        if status.state == TunnelState::Failed {
-            self.failed.notify_one();
-        }
-        self.terminal.on_status(status);
-    }
-
-    fn save_profile(&self, profile: &Profile) {
-        self.terminal.save_profile(profile);
-    }
 }
 
 pub async fn up(

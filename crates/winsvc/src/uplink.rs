@@ -17,11 +17,12 @@ use windows_sys::Win32::{
     Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, HANDLE},
     NetworkManagement::{
         IpHelper::{
-            CancelMibChangeNotify2, FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-            GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
-            GetUnicastIpAddressTable, IF_TYPE_IEEE80211, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK,
-            IF_TYPE_TUNNEL, IF_TYPE_WWANPP, IF_TYPE_WWANPP2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
-            MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange, NotifyRouteChange2,
+            CancelMibChangeNotify2, ConvertInterfaceAliasToLuid, FreeMibTable, GAA_FLAG_SKIP_ANYCAST,
+            GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIfEntry2, GetIpForwardTable2,
+            GetIpInterfaceEntry, GetUnicastIpAddressTable, IF_TYPE_IEEE80211, IF_TYPE_PROP_VIRTUAL,
+            IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IF_TYPE_WWANPP, IF_TYPE_WWANPP2, IP_ADAPTER_ADDRESSES_LH,
+            MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
+            NotifyRouteChange2,
         },
         Ndis::{IfOperStatusUp, NET_LUID_LH},
     },
@@ -31,7 +32,25 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::win::{check, from_sockaddr};
+use crate::win::{check, from_sockaddr, wide};
+
+/// Pin both address families to the interface named by the user, even across route changes.
+#[derive(Clone, Copy)]
+pub struct Interface(u64);
+
+impl Interface {
+    pub fn named(alias: &str) -> io::Result<Self> {
+        let mut luid = NET_LUID_LH::default();
+        // SAFETY: the alias is NUL-terminated and the output lives through the call.
+        check(unsafe { ConvertInterfaceAliasToLuid(wide(alias).as_ptr(), &mut luid) })?;
+        // SAFETY: the call initialized the LUID.
+        Ok(Self(unsafe { luid.Value }))
+    }
+
+    pub fn bind(self, socket: &socket2::Socket, addr: SocketAddr) -> io::Result<()> {
+        Uplink::detect_on(None, Some(self))?.bind(socket, addr)
+    }
+}
 
 /// A default route and its interface.
 #[derive(Debug, Clone)]
@@ -89,7 +108,18 @@ fn select(candidates: Vec<Candidate>, tunnel: Option<u64>) -> Option<Path> {
 impl Uplink {
     /// Reads the current routes; `tunnel` is the LUID of our own interface.
     pub fn detect(tunnel: Option<u64>) -> io::Result<Self> {
-        Ok(Self { v4: select(candidates(AF_INET)?, tunnel), v6: select(candidates(AF_INET6)?, tunnel) })
+        Self::detect_on(tunnel, None)
+    }
+
+    fn detect_on(tunnel: Option<u64>, interface: Option<Interface>) -> io::Result<Self> {
+        let path = |family| -> io::Result<_> {
+            let mut routes = candidates(family)?;
+            if let Some(interface) = interface {
+                routes.retain(|route| route.luid == interface.0);
+            }
+            Ok(select(routes, tunnel))
+        };
+        Ok(Self { v4: path(AF_INET)?, v6: path(AF_INET6)? })
     }
 
     pub fn network(&self) -> Option<Network> {
@@ -337,20 +367,24 @@ struct Tracked {
 /// Keeps the engine and its sockets on the current uplink while the tunnel runs.
 pub struct Tracker {
     tunnel: u64,
+    interface: Option<Interface>,
     state: Mutex<Tracked>,
 }
 
 impl Tracker {
     /// Starts without an uplink; call `refresh` once the engine runs.
-    pub fn new(tunnel: u64) -> Arc<Self> {
-        Arc::new(Self { tunnel, state: Mutex::new(Tracked { uplink: Uplink::default(), suspended: false }) })
+    pub fn new(tunnel: u64, interface: Option<Interface>) -> Arc<Self> {
+        Arc::new(Self { tunnel, interface, state: Mutex::new(Tracked { uplink: Uplink::default(), suspended: false }) })
     }
 
-    pub fn outside(self: &Arc<Self>) -> Outside {
+    pub fn outside(self: &Arc<Self>, nameserver: Option<SocketAddr>) -> Outside {
         let (tracker, same) = (self.clone(), self.clone());
         Outside::with_nameservers(
             Arc::new(move |socket, addr| tracker.state.lock().unwrap().uplink.bind(socket, addr)),
             Arc::new(move || {
+                if let Some(server) = nameserver {
+                    return vec![server];
+                }
                 let uplink = same.state.lock().unwrap().uplink.clone();
                 uplink.nameservers()
             }),
@@ -375,7 +409,7 @@ impl Tracker {
         let new = if state.suspended {
             Uplink::default()
         } else {
-            match Uplink::detect(Some(self.tunnel)) {
+            match Uplink::detect_on(Some(self.tunnel), self.interface) {
                 Ok(uplink) => uplink,
                 Err(err) => return log::warn!("reading routes: {err}"),
             }

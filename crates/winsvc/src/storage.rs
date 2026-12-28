@@ -248,7 +248,7 @@ unsafe fn take(output: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
 }
 
 /// Encrypts for the account the process runs as.
-fn protect(plain: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+pub fn protect(plain: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: the input is only read, and `output` receives an allocation that `take` frees.
     unsafe {
@@ -265,7 +265,7 @@ fn protect(plain: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     }
 }
 
-fn unprotect(encrypted: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+pub fn unprotect(encrypted: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: as in `protect`.
     unsafe {

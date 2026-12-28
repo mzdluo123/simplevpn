@@ -1,30 +1,35 @@
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{self, BufRead, IsTerminal, Write},
     net::SocketAddr,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
 };
 
 use clap::{Parser, Subcommand};
-use tunnel_core::{DeviceInfo, EngineConfig, Outside, Platform, Profile, SocketHook, Status, login, logout};
+use tokio::sync::Notify;
+use tunnel_core::{
+    DeviceInfo, EngineConfig, Outside, Platform, Profile, SocketHook, Status, TunnelState, login, logout,
+};
 use tunnel_proto::Bootstrap;
 use zeroize::Zeroizing;
 
-use crate::{
-    system::{self, MTU},
-    up::up,
-};
+#[cfg(windows)]
+use crate::system::up;
+use crate::system::{self, MTU};
+#[cfg(unix)]
+use crate::up::up;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Parser)]
 #[command(version, about = "Tunnel client for the command line")]
 struct Cli {
-    /// Where the device key and configuration are kept, unencrypted
-    #[arg(long, global = true, default_value = "profile.json")]
+    /// Device key and configuration (encrypted for the current account on Windows)
+    #[arg(long, global = true)]
+    #[cfg_attr(unix, arg(default_value = "profile.json"))]
+    #[cfg_attr(windows, arg(default_value = "profile.dat"))]
     profile: PathBuf,
     /// Send outer connections through this interface
     #[arg(long, global = true)]
@@ -49,7 +54,7 @@ enum Command {
         #[arg(long)]
         replace: Option<String>,
     },
-    /// Send all traffic of this computer through the tunnel until Ctrl-C; needs root
+    /// Send all traffic through the tunnel until Ctrl-C; requires administrator privileges
     Up,
     /// Remove this device from the account and delete the profile
     Logout,
@@ -74,9 +79,24 @@ pub fn main() -> ExitCode {
     }
 }
 
+#[cfg(unix)]
 fn save(path: &Path, profile: &Profile) -> io::Result<()> {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
     let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
     file.write_all(&serde_json::to_vec_pretty(profile)?)
+}
+
+#[cfg(windows)]
+fn save(path: &Path, profile: &Profile) -> io::Result<()> {
+    let encrypted = tunnel_winsvc::protect(&Zeroizing::new(serde_json::to_vec(profile)?))?;
+    // Never truncate a working profile or follow an existing link from the elevated process.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = file.write_all(&encrypted).and_then(|_| file.sync_all());
+    drop(file);
+    result.and_then(|_| fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = fs::remove_file(tmp);
+    })
 }
 
 fn outside(interface: Option<String>, nameserver: Option<SocketAddr>) -> Outside {
@@ -111,6 +131,25 @@ impl Platform for Terminal {
     }
 }
 
+/// Wake `up` on a terminal failure so it can restore networking.
+pub struct Listener {
+    pub terminal: Terminal,
+    pub failed: Arc<Notify>,
+}
+
+impl Platform for Listener {
+    fn on_status(&self, status: Status) {
+        if status.state == TunnelState::Failed {
+            self.failed.notify_one();
+        }
+        self.terminal.on_status(status);
+    }
+
+    fn save_profile(&self, profile: &Profile) {
+        self.terminal.save_profile(profile);
+    }
+}
+
 fn read_password() -> io::Result<Zeroizing<String>> {
     if io::stdin().is_terminal() {
         return rpassword::prompt_password("Password: ").map(Zeroizing::new);
@@ -122,6 +161,9 @@ fn read_password() -> io::Result<Zeroizing<String>> {
 
 fn load(path: &Path) -> Result<Profile, Error> {
     let content = fs::read(path).map(Zeroizing::new).map_err(|err| format!("{}: {err}", path.display()))?;
+    #[cfg(windows)]
+    let content = tunnel_winsvc::unprotect(&content)
+        .map_err(|err| format!("cannot decrypt {} with this Windows account: {err}", path.display()))?;
     Ok(serde_json::from_slice(&content)?)
 }
 
