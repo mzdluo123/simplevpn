@@ -11,6 +11,7 @@ pub mod engine;
 #[cfg(unix)]
 pub mod fd;
 pub mod logbuf;
+mod outer;
 mod power;
 pub mod probe;
 pub mod profile;

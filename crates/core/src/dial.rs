@@ -27,6 +27,7 @@ use tunnel_proto::{
 use zeroize::Zeroizing;
 
 use crate::{
+    outer::OuterStream,
     power::SendGate,
     status::{ErrorCode, StatusHub, TunnelState},
 };
@@ -60,7 +61,7 @@ impl Request {
 }
 
 pub(crate) struct Opened {
-    pub conn: Conn<TcpStream>,
+    pub conn: Conn<OuterStream>,
     pub welcome: Welcome,
     /// Cancelled when the network changes or the tunnel stops.
     pub epoch: CancellationToken,
@@ -109,8 +110,8 @@ pub(crate) async fn shake_hands(
     credentials: Credentials<'_>,
     hello: &Hello,
     window: WindowConfig,
-) -> Result<(Conn<TcpStream>, Welcome), OpenError> {
-    match timeout(ANSWER_TIMEOUT, Conn::open(stream, endpoint, credentials, hello, window)).await {
+) -> Result<(Conn<OuterStream>, Welcome), OpenError> {
+    match timeout(ANSWER_TIMEOUT, Conn::open(OuterStream::new(stream), endpoint, credentials, hello, window)).await {
         Ok(result) => result,
         Err(_) => Err(OpenError::Unanswered(io::ErrorKind::TimedOut.into())),
     }
@@ -475,7 +476,7 @@ impl Dialer {
         }
     }
 
-    async fn attempt(&self, ticket: &mut Ticket, request: &Request) -> Result<(Conn<TcpStream>, Welcome), OpenError> {
+    async fn attempt(&self, ticket: &mut Ticket, request: &Request) -> Result<(Conn<OuterStream>, Welcome), OpenError> {
         let spare = match ticket.spare.take() {
             Some(spare) => spare.connecting.await.ok().and_then(Result::ok).filter(is_quiet),
             None => None,
@@ -501,7 +502,7 @@ impl Dialer {
     }
 
     /// Tests a configuration that is not in use yet; failures have no other effect.
-    pub async fn try_endpoint(&self, endpoint: &Endpoint, request: &Request) -> Result<Conn<TcpStream>, OpenError> {
+    pub async fn try_endpoint(&self, endpoint: &Endpoint, request: &Request) -> Result<Conn<OuterStream>, OpenError> {
         let mut ticket = {
             let state = self.state.lock().unwrap();
             Ticket {

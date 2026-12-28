@@ -102,7 +102,7 @@ class TunnelService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addRoute("::", 0)
             .addDnsServer("198.18.0.2")
-            // The core's own connections stay outside.
+            // The core's own connections stay outside, so its sockets need no protect().
             .addDisallowedApplication(packageName)
             .setConfigureIntent(openApp())
             .apply { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) setMetered(false) }
@@ -124,9 +124,6 @@ class TunnelService : VpnService() {
             override fun onProfile(json: String) {
                 store.profile = json
             }
-
-            // Excluding the whole app from the VPN already covers every socket.
-            override fun protect(fd: Int) = true
         }
 
     private fun currentStatus(): String {
@@ -290,7 +287,9 @@ class TunnelService : VpnService() {
         private const val ACTION_STOP = "com.rainchan.simplevpn.STOP"
         private const val CHANNEL = "tunnel"
         private const val NOTIFICATION = 1
-        private const val MTU = 8500
+
+        /** A packet holds a whole frame of the tunnel, so nothing is split. */
+        private const val MTU = 16444
 
         /** The VPN permission must have been granted. */
         fun start(context: Context) {

@@ -345,7 +345,7 @@ const MB: usize = 1 << 20;
 #[test]
 #[ignore = "needs a network namespace"]
 fn bulk() {
-    for mtu in [8500, 1500] {
+    for mtu in [16444, 8500, 1500] {
         println!("mtu {mtu}");
         let lab = Lab::new(mtu);
         let (_, used) = lab.measure("upload 256 MB", || upload(lab.connect(SINK), 256 * MB));

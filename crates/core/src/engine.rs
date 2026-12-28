@@ -21,6 +21,7 @@ use crate::{
     Profile,
     dial::{DialError, DialSettings, Dialer, Request, SocketHook},
     dns::{self, Query, Reply},
+    outer::OuterStream,
     power::{KeepList, SendGate},
     probe::{self, ProbeResult},
     stack::{self, DNS_ADDR, PacketSink, Policy, StackInput},
@@ -75,7 +76,7 @@ impl Shared {
     }
 
     /// Runs one CONFIG request on an open connection.
-    async fn exchange(conn: &mut tunnel_proto::Conn<tokio::net::TcpStream>) -> Option<ConfigResponse> {
+    async fn exchange(conn: &mut tunnel_proto::Conn<OuterStream>) -> Option<ConfigResponse> {
         let answer = timeout(EXCHANGE_TIMEOUT, conn.exchange(&[], MAX_BODY)).await.ok()?.ok()?;
         let _ = timeout(Duration::from_secs(1), conn.close()).await;
         serde_json::from_slice(&answer).ok()

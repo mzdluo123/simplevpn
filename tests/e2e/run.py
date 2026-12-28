@@ -67,7 +67,7 @@ def setup_network():
             ip(ns, "link", "set", dev, "up")
     ip("inet", "addr", "add", f"{INET2}/24", "dev", "tosrv")
     ip("cli", "tuntap", "add", "dev", "tun0", "mode", "tun")
-    ip("cli", "link", "set", "tun0", "mtu", "8500", "up")
+    ip("cli", "link", "set", "tun0", "mtu", "16444", "up")
     ip("cli", "addr", "add", "198.18.0.1/32", "dev", "tun0")
     ip("cli", "route", "add", "default", "dev", "tun0")
     with contextlib.suppress(subprocess.CalledProcessError):

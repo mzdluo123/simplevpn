@@ -22,6 +22,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::TcpStream,
     time::Instant,
 };
 
@@ -138,6 +139,14 @@ pub enum OpenError {
     #[error(transparent)]
     Handshake(#[from] HandshakeError),
 }
+
+/// What a connection runs over.
+pub trait Transport: AsyncRead + AsyncWrite + Unpin {
+    /// Fewer than `missing` further bytes are of no use, so there is no need to wake up for them.
+    fn expect(&mut self, _missing: usize) {}
+}
+
+impl Transport for TcpStream {}
 
 pub struct Conn<S> {
     io: S,
@@ -404,7 +413,7 @@ impl<S> Conn<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+impl<S: Transport> Conn<S> {
     /// Client side of the handshake on a connected stream.
     pub async fn open(
         mut io: S,
@@ -489,6 +498,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     self.partial = pooled();
                 }
                 self.partial.extend_from_slice(&scratch.cipher[used..total]);
+                if let Some(prefix) = self.partial.first_chunk::<LEN_PREFIX>() {
+                    let frame = LEN_PREFIX + u16::from_be_bytes(*prefix) as usize;
+                    self.io.expect(frame - self.partial.len());
+                }
             } else {
                 recycle(&mut self.partial);
             }

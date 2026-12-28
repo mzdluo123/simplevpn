@@ -56,9 +56,9 @@ impl Host for JavaHost {
         });
     }
 
-    fn protect(&self, fd: i32) -> bool {
-        self.call(|env, callbacks| env.call_method(callbacks, "protect", "(I)Z", &[JValue::Int(fd)])?.z())
-            .unwrap_or(false)
+    /// The VPN excludes the whole app, which covers every socket.
+    fn protect(&self, _: i32) -> bool {
+        true
     }
 }
 

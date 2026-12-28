@@ -84,9 +84,10 @@ pub fn start(config: &str, host: Arc<dyn Host>, sink: Option<PacketSink>) -> Res
     logbuf::install();
     let config: StartConfig = serde_json::from_str(config).map_err(|_| ErrorCode::NotSignedIn)?;
     stop();
-    // One or two threads are enough; more would only wake more cores.
+    // One thread is fast enough. With more, they spend much of their time waking each other, and
+    // keep a second core awake.
     let runtime = Builder::new_multi_thread()
-        .worker_threads(if config.low_memory { 1 } else { 2 })
+        .worker_threads(1)
         .max_blocking_threads(2)
         .thread_name("tunnel")
         .enable_all()

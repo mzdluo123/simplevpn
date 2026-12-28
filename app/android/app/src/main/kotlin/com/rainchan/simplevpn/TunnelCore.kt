@@ -7,8 +7,6 @@ object TunnelCore {
         fun onStatus(json: String)
 
         fun onProfile(json: String)
-
-        fun protect(fd: Int): Boolean
     }
 
     const val NETWORK_OTHER = 0

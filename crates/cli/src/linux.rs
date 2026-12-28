@@ -18,7 +18,8 @@ use zeroize::Zeroizing;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-const MTU: u16 = 8500;
+/// A packet holds a whole frame of the tunnel, so nothing is split.
+const MTU: u16 = 16444;
 
 #[derive(Parser)]
 #[command(version, about = "Tunnel client for testing the core on Linux")]

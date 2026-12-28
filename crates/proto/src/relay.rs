@@ -12,7 +12,7 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::Conn;
+use crate::{Conn, conn::Transport};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A backlog buffer larger than this is freed once drained.
@@ -79,7 +79,7 @@ fn poll_write_local<L: AsyncWrite + Unpin>(
 
 impl<S, L, H> Relay<'_, S, L, H>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: Transport,
     L: AsyncRead + AsyncWrite + Unpin,
     H: Hooks,
 {
@@ -201,7 +201,7 @@ where
 /// both sides abruptly: RST towards the local side, and dropping `conn` without FIN.
 pub async fn relay<S, L, H>(conn: &mut Conn<S>, local: &mut L, hooks: &mut H) -> Result<(), RelayError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: Transport,
     L: AsyncRead + AsyncWrite + Unpin,
     H: Hooks,
 {

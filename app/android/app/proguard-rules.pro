@@ -4,5 +4,4 @@
 -keepclassmembers class * implements com.rainchan.simplevpn.TunnelCore$Callbacks {
     void onStatus(java.lang.String);
     void onProfile(java.lang.String);
-    boolean protect(int);
 }

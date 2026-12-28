@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpStream, time::timeout};
+use tokio::time::timeout;
 use tunnel_proto::{
     Bootstrap, Conn, Endpoint, Hello, Mode, Network, WindowBudget, WindowConfig,
     config::encode_key,
@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 use crate::{
     Profile,
     dial::{SocketHook, clock_offset, connect, shake_hands, timestamp},
+    outer::OuterStream,
     status::ErrorCode,
 };
 
@@ -52,7 +53,7 @@ impl From<ErrorCode> for LoginError {
 
 /// Opens an ENROLL connection. The password must not travel in the request, which could be
 /// replayed and has no forward secrecy.
-async fn open(endpoint: &Endpoint, key: &[u8; 32], hook: &SocketHook) -> Result<Conn<TcpStream>, OpenError> {
+async fn open(endpoint: &Endpoint, key: &[u8; 32], hook: &SocketHook) -> Result<Conn<OuterStream>, OpenError> {
     let mut offset = 0;
     loop {
         let hello = Hello {
