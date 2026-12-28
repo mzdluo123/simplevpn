@@ -20,6 +20,10 @@ tests/power/qemu.sh gcm --direct > target/power/direct.json
 tests/power/report.py target/power/{direct,push}.json
 tests/power/qemu.sh gcm --link sa-edge > target/power/sa.json
 tests/power/report.py target/power/sa.json
+tests/power/qemu.sh gcm --link wifi > target/power/wifi.json
+tests/power/qemu.sh gcm --link wifi --rtt 10 > target/power/wifi10.json
+tests/power/report.py target/power/{wifi,wifi10}.json
+tests/power/report.py --radio wifi-ac-rog target/power/{wifi,wifi10}.json
 ```
 
 每次启动一个无网卡、无硬盘的 x86_64 虚拟机，使用 TCG，不需要 KVM 或手机。`qemu.sh` 将 Python 标准库、程序、网络工具、内核模块和测试代码打包为临时 initramfs。客户机通过串口输出，宿主机标准输出只有一条 JSON；断言失败、超时、丢失抓包或没有结果时返回非零。`KERNEL_DIR` 指向解包目录，`BIN_DIR` 指向含两个可执行文件的目录，`TIMEOUT` 是宿主机秒数（默认 240）。长实验要给启动、登录和 TCG 调度留余量。不同版本内核请使用不同的空目录。
@@ -51,7 +55,9 @@ tests/power/report.py target/power/sa.json
 - `gcm` 默认 `--size 512 --period 60 --duration 135`。长度可选 1、512、1024 字节，周期可选 60、480、720 秒，未指定时长时取两个周期加 15 秒。长周期需设置 `TIMEOUT`，例如 `TIMEOUT=1800 tests/power/qemu.sh gcm --period 720`。
 - 其他负载默认 `--duration 39 --period 8`。都是客户机真实秒数，第一个事件在一个周期后，窗口右端点不发送；TCP 定时器不加速。
 - `--ping 40`：服务端保活间隔（秒），取部署模板初始值。中间盒静默上限比它长 8 秒，这是可控实验假设，不是运营商测量。
-- `--link lte-becker`（默认）或 `--link sa-edge`：分别模拟非对称 LTE、低延迟 5G SA。也可用 `--rtt 40` 代替，两端出口各加一半指定延迟（毫秒）。`--loss 0` 为每方向独立随机丢包百分数；非零时跳过整形后的探测。随机抖动和丢包实验需重复。
+- `--link lte-becker`（默认）或 `--link sa-edge`：分别模拟非对称 LTE、低延迟 5G SA。单独传 `--rtt 40` 则使用自定义蜂窝链路，两端出口各加一半指定延迟（毫秒）。
+- `--link wifi`：CLI 使用 Wi-Fi 网络类型，默认按论文中经过家庭路由器至远端服务器的约 60 ms RTT 校准。可加 `--rtt 10` 指定两端各加 5 ms，仍使用 Wi-Fi 网络类型和功耗模型。这是低延迟对照，并非 Wi-Fi 6/7 的测量值。
+- `--loss 0` 为每方向独立随机丢包百分数；非零时跳过整形后的探测。随机抖动和丢包实验需重复。
 
 ## 读报告
 
@@ -61,6 +67,8 @@ tests/power/report.py target/power/sa.json
 tests/power/report.py --tail 10 --mw 400 --mj 100 target/power/{direct,push}.json
 ```
 
-`report.py` 自动为 LTE 和 SA 链路选择 `lte-huang`、`nr-ding`，也可用 `--radio` 指定任一模型。两者是独立论文的参考值，不是链路实验中同一台设备的功耗。`--rtt` 自定义链路和旧轨迹默认用 `synthetic`。传入 `--tail`、`--mw` 或 `--mj` 也会选择合成模型（未指定的值取 2 秒、400 mW、100 mJ）；不能和论文模型混用。
+`report.py` 为 LTE、SA、Wi-Fi 分别选择 `lte-huang`、`nr-ding`、`wifi-huang`。可用 `--radio wifi-huang` 等参数对现有轨迹换模型，不会改变实际采集时的网络类型或延迟。自定义蜂窝链路和旧轨迹默认用 `synthetic`。传入 `--tail`、`--mw` 或 `--mj` 也会选择合成模型（未指定的值取 2 秒、400 mW、100 mJ）；不能和论文模型混用。
+
+Wi-Fi 默认用熄屏 HTC 的信标、激活和尾部参数。另可用 `--radio wifi-ac-rog` 检查 802.11ac 的 200 ms 休眠超时；该研究未给出激活成本，因此输出 `tail_only_mWh`（仅尾部），不与默认模型的 `model_mWh` 混算。见[论文出处与适用边界](CALIBRATION.md)。
 
 每帧刷新尾部，截到采样终点，重叠窗口不重复计时。`prior_s` 为开窗前最后一帧相对时间，继承剩余尾部，不重算激活；没有该字段的旧轨迹假设开窗时空闲。`bursts` 是窗口内新激活次数，`tail_s` 是尾部时间并集。合成模型的增量为 `(tail_s × mW + bursts × mJ) / 3600` mWh。所有模型均不包含数据传输本身、基带状态对时延的反馈、屏幕或电池曲线，不适合估算大流量场景的总能耗。

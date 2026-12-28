@@ -11,6 +11,10 @@ from pathlib import Path
 LTE_IDLE_MW = 11.4 + (594.3 - 11.4) * 43.2 / 1280.2
 LTE_TAIL = 11.576
 
+# Same handset, associated with an AP. Average the periodic beacon listens over idle time.
+WIFI_IDLE_MW = 11.4 + (77.2 - 11.4) * 7.6 / 308.2
+LINK_RADIO = {'lte-becker': 'lte-huang', 'sa-edge': 'nr-ding', 'wifi': 'wifi-huang'}
+
 
 def lte_tail_mj(seconds):
     """Integral since the last frame. DRX On replaces, not adds to, the tail base."""
@@ -59,6 +63,12 @@ def estimate(row, radio, tail, mw, mj):
         if radio == 'nr-ding':
             # Ding et al., TMC 2024, Table 1: default release to IDLE, not INACTIVE.
             tail, mw, mj = 16, 292.5 - 112.5, (400.5 - 112.5) * 1.2
+        elif radio == 'wifi-huang':
+            tail, mw, mj = 0.2381, 119.3 - WIFI_IDLE_MW, (124.4 - WIFI_IDLE_MW) * 0.0791
+        elif radio == 'wifi-ac-rog':
+            # Aggarwal et al., INFOCOM 2021, Table II. No measured activation cost:
+            # integrate only IDLE above ON [Associated], never borrow another phone's promotion.
+            tail, mw, mj = 0.200, 588 - 108, 0
 
         def tail_mj(seconds):
             return seconds * mw
@@ -69,7 +79,8 @@ def estimate(row, radio, tail, mw, mj):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('traces', nargs='+', type=Path)
-    parser.add_argument('--radio', choices=['nr-ding', 'lte-huang', 'synthetic'])
+    parser.add_argument('--radio', choices=[*LINK_RADIO.values(), 'wifi-ac-rog', 'synthetic'],
+                        help='wifi-ac-rog reports tail only; other models include activation')
     parser.add_argument('--tail', type=float, help='synthetic tail seconds (default 2)')
     parser.add_argument('--mw', type=float, help='synthetic tail power above idle (default 400)')
     parser.add_argument('--mj', type=float, help='synthetic energy per activation (default 100)')
@@ -83,11 +94,12 @@ def main():
     if tail <= 0 or not all(math.isfinite(x) and x >= 0 for x in (tail, mw, mj)):
         parser.error('expected positive tail and nonnegative finite costs')
 
-    print('trace\tradio\tseconds\tframes\tbytes\tbursts\ttail_s\tmodel_mWh\tclient_cpu_ms\tmessages\tp95_ms')
+    energy_column = 'tail_only_mWh' if args.radio == 'wifi-ac-rog' else 'model_mWh'
+    print(f'trace\tradio\tseconds\tframes\tbytes\tbursts\ttail_s\t{energy_column}\tclient_cpu_ms\tmessages\tp95_ms')
     for path in args.traces:
         row = json.loads(path.read_text())
         frames = row['frames']
-        default = {'lte-becker': 'lte-huang', 'sa-edge': 'nr-ding'}.get(row.get('link'), 'synthetic')
+        default = LINK_RADIO.get(row.get('link'), 'synthetic')
         radio = args.radio or ('synthetic' if custom else default)
         bursts, busy, cost = estimate(row, radio, tail, mw, mj)
         delays = sorted(row['latency_ms'])

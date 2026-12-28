@@ -105,7 +105,10 @@ def probe_link():
 def configure_link(args):
     baseline = probe_link()
     jitter = 0
-    if args.link == 'lte-becker':
+    if args.link == 'wifi' and args.rtt is None:
+        # Huang §4.3: phone to remote server over Wi-Fi, not just the local AP.
+        up = down = 30 - baseline['median_ms'] / 2
+    elif args.link == 'lte-becker':
         # Measured one-way medians, not a symmetric split of a measured RTT.
         half = baseline['median_ms'] / 2
         up, down = 30 - half, 10 - half
@@ -201,9 +204,8 @@ def main():
     parser.add_argument('--duration', type=int)
     parser.add_argument('--period', type=int)
     parser.add_argument('--ping', type=int, default=40)
-    link = parser.add_mutually_exclusive_group()
-    link.add_argument('--link', choices=['lte-becker', 'sa-edge'])
-    link.add_argument('--rtt', type=float, help='fixed symmetric netem delay, round trip in ms')
+    parser.add_argument('--link', choices=['lte-becker', 'sa-edge', 'wifi'])
+    parser.add_argument('--rtt', type=float, help='fixed symmetric netem delay, round trip in ms')
     parser.add_argument('--loss', type=float, default=0, help='independent loss percentage per direction')
     args = parser.parse_args(Path('/args').read_text().splitlines())
     if args.scenario == 'gcm':
@@ -218,6 +220,8 @@ def main():
         args.duration = 2 * args.period + 15 if args.scenario == 'gcm' else 39
     if args.rtt is None:
         args.link = args.link or 'lte-becker'
+    elif args.link not in (None, 'wifi'):
+        parser.error('--rtt cannot override a calibrated cellular profile')
     elif not math.isfinite(args.rtt) or args.rtt < 0:
         parser.error('invalid round trip time')
     if args.scenario != 'idle' and args.period >= args.duration:
@@ -239,7 +243,7 @@ def main():
     else:
         lab.Middlebox()
         world = lab.World(Path('/tmp'))
-        world.tell('network cellular')
+        world.tell('network wifi' if args.link == 'wifi' else 'network cellular')
         world.tell('screen on' if args.scenario == 'browse' else 'screen off')
         time.sleep(0.5)
     result = workload(args, internet, world)
