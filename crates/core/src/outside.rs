@@ -28,6 +28,9 @@ const NAMESERVER_TIMEOUT: Duration = Duration::from_secs(1);
 const DNS_GRACE: Duration = Duration::from_millis(50);
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 const MAX_ADDRESSES: usize = 4;
+/// Behind a carrier's NAT, a new connection may get the port of one the server closed within the
+/// last minute, and the server ignores it. A second socket gets another port.
+const ATTEMPTS_PER_ADDRESS: usize = 2;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const UNACKED_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -69,12 +72,13 @@ impl Outside {
     /// Opens one TCP connection to the endpoint.
     pub(crate) async fn connect(&self, endpoint: &Endpoint) -> io::Result<TcpStream> {
         if let Some(addr) = endpoint.socket_addr() {
-            return timeout(CONNECT_TIMEOUT, self.connect_to(addr)).await?;
+            let attempts = race(std::iter::repeat_n(addr.ip(), ATTEMPTS_PER_ADDRESS), |_| self.connect_to(addr));
+            return timeout(CONNECT_TIMEOUT, attempts).await?.map(|(_, stream)| stream);
         }
         let name = &endpoint.address;
         let known = self.addresses(name).await?;
-        let attempts =
-            race(ordered(&known.addresses, known.winner), |ip| self.connect_to(SocketAddr::new(ip, endpoint.port)));
+        let rounds = (0..ATTEMPTS_PER_ADDRESS).flat_map(|_| ordered(&known.addresses, known.winner));
+        let attempts = race(rounds, |ip| self.connect_to(SocketAddr::new(ip, endpoint.port)));
         let result = timeout(CONNECT_TIMEOUT, attempts).await.unwrap_or_else(|err| Err(err.into()));
         if let Some(entry) = self.known.lock().unwrap().names.get_mut(name)
             && Arc::ptr_eq(&entry.addresses, &known.addresses)
@@ -241,13 +245,8 @@ async fn race<T, F: Future<Output = io::Result<T>>>(
     mut addresses: impl Iterator<Item = IpAddr>,
     connect: impl Fn(IpAddr) -> F,
 ) -> io::Result<(IpAddr, T)> {
-    let first = addresses.next().unwrap();
-    let mut addresses = addresses.peekable();
-    if addresses.peek().is_none() {
-        return connect(first).await.map(|stream| (first, stream));
-    }
-    let mut pending = [const { None }; MAX_ADDRESSES];
-    let mut next = Some(first);
+    let mut pending = [const { None }; MAX_ADDRESSES * ATTEMPTS_PER_ADDRESS];
+    let mut next = addresses.next();
     loop {
         if let Some(ip) = next {
             let slot = pending.iter_mut().find(|slot| slot.is_none()).unwrap();
@@ -318,6 +317,21 @@ mod tests {
         .unwrap();
         assert_eq!(attempted.into_inner(), [V6, V4, second]);
         assert_eq!(winner, second);
+        assert_eq!(start.elapsed(), CONNECT_STAGGER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ignored_connection_is_replaced_by_another_to_the_same_address() {
+        let start = Instant::now();
+        let attempts = std::cell::Cell::new(0);
+        let (winner, ()) = race([V4, V4].into_iter(), |_| {
+            attempts.set(attempts.get() + 1);
+            let ignored = attempts.get() == 1;
+            async move { if ignored { std::future::pending().await } else { Ok(()) } }
+        })
+        .await
+        .unwrap();
+        assert_eq!((winner, attempts.get()), (V4, 2));
         assert_eq!(start.elapsed(), CONNECT_STAGGER);
     }
 
