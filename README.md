@@ -207,6 +207,8 @@ $profile = "$env:LOCALAPPDATA\SimpleVPN-CLI.dat"
 
 - 默认配置是当前目录下的 `profile.dat`，由 Windows DPAPI 按当前账户加密，与图形客户端的登录信息独立。
 - `up` 与图形客户端共用同一个虚拟网卡，连接前请先断开另一端。防火墙会阻止其他应用绕过隧道访问外网和局域网。
+- 与 Tailscale 同时运行时，防火墙会自动放行 Tailscale 虚拟网卡（物理网卡仍完全拦截，Tailscale 自身外层连接随默认路由走 SimpleVPN
+  隧道）；若 Tailscale 开启了全局 DNS 覆盖（NRPT 根规则 `.`），运行期间会临时收窄为 Tailscale 自己的域名，退出或下次启动时还原。
 - 自动跟随网络变化。可用 `--interface 'Wi-Fi'` 指定网卡别名，或用 `--nameserver 192.168.1.1:53` 指定解析服务器入口域名的 DNS。
 
 ### 命令行（Linux 和 macOS）
@@ -226,9 +228,9 @@ sudo ./tunnel-cli up                                     # 全部流量进隧道
 - 服务器入口是域名时，`up` 直接向当前网络的 DNS 服务器查询，不经过隧道。如果系统 DNS 是本机代理（`127.0.0.1` 之类），要用
   `--nameserver <IP>:53` 指定一个。
 - 与图形客户端不同，局域网设备仍然可以直接访问，更具体的路由（例如其他 VPN 的）也继续有效。
-- macOS 上，其他 VPN（例如 Tailscale）的 DNS 在运行期间只负责它自己的域名，其余查询都进隧道，正常退出时还原。如果进程被强行杀死，
-  重新连接那个 VPN 即可恢复它的 DNS 设置。
-- 进程退出后，接口、路由和 DNS 设置都会消失。只有不使用 systemd-resolved 的 Linux 例外：DNS 写在 `/etc/resolv.conf` 里，
+- macOS 与使用 `systemd-resolved` 的 Linux 上，其他接口或 VPN（例如 Tailscale）的全局 DNS 匹配（空域或 `~.`）在运行期间会被临时去掉，
+  只保留各自具名域名，其余查询都进隧道，正常退出时还原。如果进程被强行杀死，重新连接那个 VPN 即可恢复它的 DNS 设置。
+- 进程退出后，接口、路由和 DNS 设置都会消失。只有不使用 `systemd-resolved` 的 Linux 例外：DNS 写在 `/etc/resolv.conf` 里并持续监听外部改写，
   进程被强行杀死后要再运行一次 `up`，或用 `/etc/resolv.conf.simplevpn` 恢复。
 - Linux 上需要 `iproute2`。
 

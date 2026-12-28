@@ -26,7 +26,8 @@ use wintun::{Adapter, Session, Wintun};
 
 use crate::{
     firewall::Firewall,
-    uplink::{Watch, ip_interface},
+    nrpt::{self, Nrpt},
+    uplink::{Watch, adapter_dns_suffixes, ip_interface, tailscale_interfaces},
     win::{check, family, to_sockaddr},
 };
 
@@ -58,8 +59,11 @@ fn library() -> io::Result<Wintun> {
     Ok(library.insert(loaded).clone())
 }
 
-/// Removes interfaces that a crashed service left behind.
+/// Removes interfaces and NRPT edits that a crashed service left behind.
 pub fn remove_stale() -> io::Result<()> {
+    if let Err(err) = nrpt::restore_stale() {
+        log::warn!("restoring stale NRPT backup: {err}");
+    }
     // Wintun cleans up after opening as well as creating. The interface itself is long gone, so
     // opening is expected to fail.
     let _ = Adapter::open(&library()?, NAME);
@@ -69,7 +73,8 @@ pub fn remove_stale() -> io::Result<()> {
 pub struct Device {
     session: Arc<Session>,
     luid: u64,
-    _firewall: Firewall,
+    firewall: Arc<Firewall>,
+    nrpt: Arc<Nrpt>,
 }
 
 impl Device {
@@ -83,7 +88,8 @@ impl Device {
         configure(luid, V4.into(), ATTACH_TIMEOUT)?;
         let ipv6 = configure(luid, V6.into(), ATTACH_TIMEOUT_V6);
         adapter.set_dns_servers(&[DNS_ADDR.into()]).map_err(io::Error::other)?;
-        let firewall = Firewall::block_outside(luid)?;
+        let firewall = Arc::new(Firewall::block_outside(luid)?);
+        let nrpt = Arc::new(Nrpt::new());
         let session = Arc::new(adapter.start_session(RING_CAPACITY).map_err(io::Error::other)?);
         add_default_route(luid, Ipv4Addr::UNSPECIFIED.into())?;
         match ipv6 {
@@ -92,11 +98,31 @@ impl Device {
             Err(err) if err.raw_os_error() == Some(ERROR_NOT_FOUND as i32) => log::info!("IPv6 is disabled"),
             Err(err) => return Err(err),
         }
-        Ok(Self { session, luid, _firewall: firewall })
+        let device = Self { session, luid, firewall, nrpt };
+        device.sync_coexistence();
+        Ok(device)
     }
 
     pub fn luid(&self) -> u64 {
         self.luid
+    }
+
+    pub fn firewall(&self) -> Arc<Firewall> {
+        self.firewall.clone()
+    }
+
+    pub fn nrpt(&self) -> Arc<Nrpt> {
+        self.nrpt.clone()
+    }
+
+    /// Permits Tailscale's virtual adapter in WFP and strips competing catch-all `.` NRPT rules.
+    pub fn sync_coexistence(&self) {
+        sync_coexistence(self.luid, &self.firewall, &self.nrpt);
+    }
+
+    /// Restores any NRPT catch-all rules modified while the tunnel ran.
+    pub fn restore_nrpt(&self) {
+        self.nrpt.restore();
     }
 
     /// Writes packets for the applications. Holds no claim on the session, because the engine's
@@ -191,4 +217,29 @@ fn add_default_route(luid: u64, any: IpAddr) -> io::Result<()> {
     row.Metric = 0;
     // SAFETY: the row is initialized.
     check(unsafe { CreateIpForwardEntry2(&row) })
+}
+
+/// Keeps Tailscale's virtual adapter permitted in WFP (so inner tailnet traffic works while
+/// physical adapters stay blocked) and strips competing catch-all `.` NRPT overrides.
+pub(crate) fn sync_coexistence(tunnel: u64, firewall: &Firewall, nrpt: &Nrpt) {
+    let tailscale = match tailscale_interfaces(tunnel) {
+        Ok(luids) => luids,
+        Err(err) => {
+            log::warn!("scanning virtual interfaces: {err}");
+            Vec::new()
+        }
+    };
+    if let Err(err) = firewall.set_extra_interfaces(&tailscale) {
+        log::warn!("updating firewall rules for Tailscale: {err}");
+    }
+    let suffixes = match adapter_dns_suffixes(&tailscale) {
+        Ok(suffixes) => suffixes,
+        Err(err) => {
+            log::warn!("reading Tailscale DNS suffixes: {err}");
+            Vec::new()
+        }
+    };
+    if let Err(err) = nrpt.keep_dns(&suffixes) {
+        log::warn!("updating NRPT rules: {err}");
+    }
 }

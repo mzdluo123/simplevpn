@@ -4,6 +4,7 @@
 mod device;
 mod firewall;
 mod host;
+mod nrpt;
 mod pipe;
 mod service;
 mod storage;

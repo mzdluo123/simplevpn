@@ -18,14 +18,19 @@ use crate::{
 /// Network changes come in bursts.
 const DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// Runs a system tool. Some of them only report errors as text.
-pub fn tool(name: &str, args: &[&str]) -> io::Result<()> {
+/// Runs a system tool and returns its standard output. Some tools only report errors as text.
+pub fn tool_output(name: &str, args: &[&str]) -> io::Result<String> {
     let output = Command::new(name).args(args).output().map_err(|err| io::Error::other(format!("{name}: {err}")))?;
     if output.status.success() && output.stderr.is_empty() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     let message = String::from_utf8_lossy(&output.stderr);
     Err(io::Error::other(format!("{name} {}: {}", args.join(" "), message.trim())))
+}
+
+/// Runs a system tool. Some of them only report errors as text.
+pub fn tool(name: &str, args: &[&str]) -> io::Result<()> {
+    tool_output(name, args).map(|_| ())
 }
 
 pub async fn up(
@@ -64,16 +69,18 @@ pub async fn up(
             _ = hangup.recv() => break Ok(()),
             () = failed.notified() => break Err("the server no longer accepts this device, sign in again".into()),
             changed = watch.changed() => {
-                changed?;
+                let network_changed = changed?;
                 tokio::time::sleep(DEBOUNCE).await;
                 if let Err(err) = system.keep_dns() {
                     log::warn!("setting the DNS server: {err}");
                 }
-                match tracker.refresh(&mut system) {
-                    Ok(true) => engine.set_network(tracker.network()),
-                    // The computer may have slept: drops connections that died meanwhile.
-                    Ok(false) => engine.set_interactive(true),
-                    Err(err) => log::warn!("reading the network: {err}"),
+                if network_changed {
+                    match tracker.refresh(&mut system) {
+                        Ok(true) => engine.set_network(tracker.network()),
+                        // The computer may have slept: drops connections that died meanwhile.
+                        Ok(false) => engine.set_interactive(true),
+                        Err(err) => log::warn!("reading the network: {err}"),
+                    }
                 }
             }
         }

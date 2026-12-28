@@ -1,12 +1,18 @@
 //! The parts of the client that depend on Linux.
 
 use std::{
+    collections::VecDeque,
+    ffi::{CString, OsStr, OsString},
     fs::{self, OpenOptions},
     io,
-    net::SocketAddr,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use tokio::io::{AsyncBufReadExt, BufReader, Interest, unix::AsyncFd};
@@ -15,7 +21,7 @@ use tunnel_proto::Network;
 
 use crate::{
     client::{Error, Terminal, print_status},
-    up::tool,
+    up::{tool, tool_output},
 };
 
 /// A packet holds a whole frame of the tunnel, so nothing is split.
@@ -31,6 +37,14 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Exists while the tunnel runs, and after a crash.
 const RESOLV_CONF_BACKUP: &str = "/etc/resolv.conf.simplevpn";
 const RESOLVED: &str = "/run/systemd/resolve";
+const RESOLVED_NETIF: &str = "/run/systemd/resolve/netif";
+const NETWORKD_LINKS: &str = "/run/systemd/netif/links";
+/// Tailscale's local stub resolvers, which are unreachable over a physical interface.
+const TAILSCALE_DNS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+const TAILSCALE_DNS_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
+/// Stops an infinite rewrite loop if another daemon keeps overwriting `/etc/resolv.conf`.
+const REWRITE_WINDOW: Duration = Duration::from_secs(30);
+const MAX_REWRITES: usize = 15;
 
 /// Opens a TUN interface, creating it if necessary.
 pub fn open_tun(name: &str) -> io::Result<OwnedFd> {
@@ -103,17 +117,110 @@ fn uses_resolved() -> bool {
     fs::canonicalize(RESOLV_CONF).is_ok_and(|path| path.starts_with(RESOLVED))
 }
 
-/// DNS servers of the network, also while `RESOLV_CONF` names our own.
-pub fn nameservers() -> io::Result<Vec<String>> {
-    let path = if uses_resolved() {
-        // The servers of all interfaces, unlike the file that names the local resolver.
-        Path::new(RESOLVED).join("resolv.conf")
-    } else if is_ours(&fs::read_to_string(RESOLV_CONF)?) {
-        RESOLV_CONF_BACKUP.into()
-    } else {
-        RESOLV_CONF.into()
-    };
+/// DNS servers of the uplink network, also while `RESOLV_CONF` names our own.
+pub fn nameservers(interfaces: &[&str]) -> io::Result<Vec<String>> {
+    if uses_resolved() {
+        let mut servers = Vec::new();
+        for interface in interfaces {
+            if let Ok(output) = tool_output("resolvectl", &["--no-pager", "dns", interface]) {
+                for server in parse_link_dns(&output) {
+                    if !servers.contains(&server) {
+                        servers.push(server);
+                    }
+                }
+            }
+        }
+        if !servers.is_empty() {
+            return Ok(servers);
+        }
+        // Fallback when no uplink interface is known yet or `resolvectl` is unavailable.
+        let path = Path::new(RESOLVED).join("resolv.conf");
+        return Ok(parse_nameservers(&fs::read_to_string(path)?));
+    }
+    let path = if is_ours(&fs::read_to_string(RESOLV_CONF)?) { RESOLV_CONF_BACKUP } else { RESOLV_CONF };
     Ok(parse_nameservers(&fs::read_to_string(path)?))
+}
+
+fn parse_link_dns(output: &str) -> Vec<String> {
+    let mut servers = Vec::new();
+    let mut in_link = false;
+    for line in output.lines() {
+        let rest = if let Some((_, rest)) = line.split_once("):") {
+            in_link = true;
+            rest
+        } else if in_link && line.starts_with(char::is_whitespace) {
+            line
+        } else {
+            in_link = false;
+            continue;
+        };
+        for token in rest.split_whitespace() {
+            // Strip optional DoT SNI (`ip#servername`).
+            let server = token.split('#').next().unwrap_or(token);
+            if !server.is_empty() {
+                servers.push(server.to_owned());
+            }
+        }
+    }
+    servers
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ResolvedDomains {
+    global: Vec<String>,
+    links: Vec<(String, Vec<String>)>,
+}
+
+fn parse_link_domains(output: &str) -> ResolvedDomains {
+    enum Target {
+        Global,
+        Link(usize),
+    }
+    let mut result = ResolvedDomains::default();
+    let mut current = None;
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("Global:") {
+            result.global.extend(rest.split_whitespace().map(str::to_owned));
+            current = Some(Target::Global);
+        } else if let Some(rest) = line.strip_prefix("Link ")
+            && let Some((_, after_paren)) = rest.split_once('(')
+            && let Some((name, domains)) = after_paren.split_once("):")
+        {
+            let index = result.links.len();
+            result.links.push((name.to_owned(), domains.split_whitespace().map(str::to_owned).collect()));
+            current = Some(Target::Link(index));
+        } else if line.starts_with(char::is_whitespace) {
+            match current {
+                Some(Target::Global) => result.global.extend(line.split_whitespace().map(str::to_owned)),
+                Some(Target::Link(index)) => {
+                    result.links[index].1.extend(line.split_whitespace().map(str::to_owned));
+                }
+                None => {}
+            }
+        } else {
+            current = None;
+        }
+    }
+    result
+}
+
+/// Leaves a link only the domains it names. `None` if it does not carry the catch-all `~.`.
+fn without_catch_all(domains: &[String]) -> Option<Vec<String>> {
+    if !domains.iter().any(|domain| domain == "~.") {
+        return None;
+    }
+    Some(domains.iter().filter(|domain| domain.as_str() != "~.").cloned().collect())
+}
+
+fn set_link_domains(interface: &str, domains: &[String]) -> io::Result<()> {
+    let mut args = vec!["domain", interface];
+    if domains.is_empty() {
+        // Without a domain argument `resolvectl domain <link>` queries instead of clearing.
+        args.push("");
+    } else {
+        args.extend(domains.iter().map(String::as_str));
+    }
+    tool("resolvectl", &args)
 }
 
 fn parse_nameservers(resolv_conf: &str) -> Vec<String> {
@@ -121,6 +228,18 @@ fn parse_nameservers(resolv_conf: &str) -> Vec<String> {
     let servers =
         lines.by_ref().filter_map(|mut words| words.next().filter(|&word| word == "nameserver").and(words.next()));
     servers.map(str::to_owned).collect()
+}
+
+fn should_update_backup(content: &str) -> bool {
+    if content.contains("generated by tailscale") {
+        return false;
+    }
+    parse_nameservers(content).iter().filter_map(|ip| ip.parse::<IpAddr>().ok()).any(|ip| match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && v4 != DNS_ADDR && v4 != TAILSCALE_DNS_V4,
+        IpAddr::V6(v6) => {
+            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_unicast_link_local() && v6 != TAILSCALE_DNS_V6
+        }
+    })
 }
 
 fn our_resolv_conf() -> String {
@@ -141,8 +260,131 @@ pub fn kind(interface: &str) -> Network {
     }
 }
 
-/// Signals changes of links, addresses and routes.
-pub struct Watch(AsyncFd<OwnedFd>);
+struct WatchTarget {
+    wd: i32,
+    /// `None` matches every file in the watched directory.
+    file: Option<OsString>,
+}
+
+/// Watches directories via `inotify` so atomic renames of `/etc/resolv.conf` and per-link
+/// `systemd-resolved` state files are observed reliably.
+struct DnsWatch {
+    fd: AsyncFd<OwnedFd>,
+    targets: Vec<WatchTarget>,
+    resolved: bool,
+}
+
+#[repr(C, align(4))]
+struct InotifyBuffer([u8; 4096]);
+
+impl DnsWatch {
+    fn new() -> io::Result<Self> {
+        // SAFETY: `inotify_init1` returns a fresh descriptor or -1 on error.
+        let fd = unsafe {
+            let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            OwnedFd::from_raw_fd(fd)
+        };
+        // SAFETY: `OwnedFd` keeps the descriptor open and constant.
+        let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
+        let resolved = uses_resolved();
+        let mut watch = Self { fd, targets: Vec::new(), resolved };
+        if resolved {
+            let dir_mask = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_DELETE;
+            watch.try_add(Path::new(RESOLVED), libc::IN_CREATE | libc::IN_MOVED_TO, Some(OsStr::new("netif")));
+            watch.try_add(Path::new(RESOLVED), libc::IN_CREATE | libc::IN_MOVED_TO, Some(OsStr::new("resolv.conf")));
+            watch.try_add(Path::new(RESOLVED_NETIF), dir_mask, None);
+            watch.try_add(Path::new(NETWORKD_LINKS), dir_mask, None);
+        } else {
+            let mask = libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_CLOSE_WRITE | libc::IN_MODIFY;
+            let resolv = Path::new(RESOLV_CONF);
+            if let (Some(parent), Some(name)) = (resolv.parent(), resolv.file_name()) {
+                watch.try_add(parent, mask, Some(name));
+            }
+            // If `/etc/resolv.conf` is a symlink elsewhere, watch its target's parent too.
+            if let Ok(target) = fs::canonicalize(resolv)
+                && target != resolv
+                && let (Some(parent), Some(name)) = (target.parent(), target.file_name())
+            {
+                watch.try_add(parent, mask, Some(name));
+            }
+        }
+        Ok(watch)
+    }
+
+    fn try_add(&mut self, dir: &Path, mask: u32, file: Option<&OsStr>) -> bool {
+        let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else { return false };
+        // SAFETY: `path` is NUL-terminated and `fd` is a valid inotify descriptor.
+        let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), mask) };
+        if wd < 0 {
+            return false;
+        }
+        let file = file.map(OsStr::to_os_string);
+        if !self.targets.iter().any(|target| target.wd == wd && target.file == file) {
+            self.targets.push(WatchTarget { wd, file });
+        }
+        true
+    }
+
+    async fn changed(&mut self) -> io::Result<()> {
+        let mut buf = InotifyBuffer([0u8; 4096]);
+        let header = size_of::<libc::inotify_event>();
+        loop {
+            let mut guard = self.fd.readable().await?;
+            let mut matched = false;
+            let mut netif_created = false;
+            loop {
+                // SAFETY: `buf.0` is valid for writes of its length.
+                let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.0.as_mut_ptr().cast(), buf.0.len()) };
+                if n <= 0 {
+                    if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+                        guard.clear_ready();
+                    }
+                    break;
+                }
+                let n = n as usize;
+                let mut offset = 0;
+                while offset + header <= n {
+                    // SAFETY: `offset + header <= n` and `read_unaligned` needs no alignment.
+                    let event = unsafe { buf.0.as_ptr().add(offset).cast::<libc::inotify_event>().read_unaligned() };
+                    let name_start = offset + header;
+                    let name_end = name_start.saturating_add(event.len as usize).min(n);
+                    let raw_name = &buf.0[name_start..name_end];
+                    let end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+                    let name = OsStr::from_bytes(&raw_name[..end]);
+                    if event.mask & libc::IN_IGNORED != 0 {
+                        self.targets.retain(|target| target.wd != event.wd);
+                    } else if event.mask & libc::IN_Q_OVERFLOW != 0 {
+                        matched = true;
+                    } else if self.targets.iter().any(|target| {
+                        target.wd == event.wd && target.file.as_deref().is_none_or(|expected| expected == name)
+                    }) {
+                        matched = true;
+                        if self.resolved && name == OsStr::new("netif") {
+                            netif_created = true;
+                        }
+                    }
+                    offset = name_end;
+                }
+            }
+            if netif_created {
+                let dir_mask = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_DELETE;
+                self.try_add(Path::new(RESOLVED_NETIF), dir_mask, None);
+            }
+            if matched {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Signals changes of links, addresses, routes and DNS settings.
+pub struct Watch {
+    netlink: AsyncFd<OwnedFd>,
+    dns: DnsWatch,
+}
 
 impl Watch {
     pub fn new() -> io::Result<Self> {
@@ -168,20 +410,38 @@ impl Watch {
             fd
         };
         // SAFETY: an `OwnedFd` keeps its descriptor open and never changes it.
-        Ok(Self(unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?))
+        let netlink = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
+        let dns = DnsWatch::new()?;
+        Ok(Self { netlink, dns })
     }
 
-    pub async fn changed(&mut self) -> io::Result<()> {
-        let mut guard = self.0.readable().await?;
-        // The content does not matter, and neither does the error after an overflow.
-        let mut buf = [0u8; 4096];
-        // SAFETY: `buf` is valid for writes of its length.
-        while unsafe { libc::recv(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) } > 0 {}
-        if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
-            guard.clear_ready();
+    /// Returns `true` when links, addresses or routes changed, and `false` for DNS-only changes.
+    pub async fn changed(&mut self) -> io::Result<bool> {
+        tokio::select! {
+            guard = self.netlink.readable() => {
+                let mut guard = guard?;
+                // The content does not matter, and neither does the error after an overflow.
+                let mut buf = [0u8; 4096];
+                // SAFETY: `buf` is valid for writes of its length.
+                while unsafe { libc::recv(self.netlink.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) } > 0 {}
+                if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+                    guard.clear_ready();
+                }
+                Ok(true)
+            }
+            result = self.dns.changed() => {
+                result?;
+                Ok(false)
+            }
         }
-        Ok(())
     }
+}
+
+/// Another link whose `~.` catch-all routing domain we temporarily stripped.
+struct RestrictedLink {
+    interface: String,
+    original: Vec<String>,
+    current: Vec<String>,
 }
 
 /// Settings of the system that lead traffic into the tunnel. The routes disappear with the
@@ -190,12 +450,26 @@ pub struct System {
     tunnel: String,
     /// Changed settings of the kernel and their old values.
     kernel: Vec<(PathBuf, String)>,
+    using_resolved: bool,
+    warned_global_catch_all: bool,
+    restricted: Vec<RestrictedLink>,
     replaced_resolv_conf: bool,
+    resolv_rewrites: VecDeque<Instant>,
+    warned_resolv_fight: bool,
 }
 
 impl System {
     pub fn new(tunnel: &str) -> Self {
-        Self { tunnel: tunnel.into(), kernel: Vec::new(), replaced_resolv_conf: false }
+        Self {
+            tunnel: tunnel.into(),
+            kernel: Vec::new(),
+            using_resolved: false,
+            warned_global_catch_all: false,
+            restricted: Vec::new(),
+            replaced_resolv_conf: false,
+            resolv_rewrites: VecDeque::new(),
+            warned_resolv_fight: false,
+        }
     }
 
     /// Strict reverse path filtering drops the server's answers, because the best route to it
@@ -233,44 +507,154 @@ impl System {
         self.set_dns()
     }
 
+    fn set_tunnel_dns(&self) -> io::Result<()> {
+        // Settings of an interface disappear with it.
+        tool("resolvectl", &["dns", &self.tunnel, &DNS_ADDR.to_string()])?;
+        tool("resolvectl", &["domain", &self.tunnel, "~."])?;
+        tool("resolvectl", &["default-route", &self.tunnel, "yes"])
+    }
+
     fn set_dns(&mut self) -> io::Result<()> {
         // A crash may have left our own file behind.
         restore_resolv_conf()?;
         if uses_resolved() {
-            // Settings of an interface disappear with it.
-            tool("resolvectl", &["dns", &self.tunnel, &DNS_ADDR.to_string()])?;
-            tool("resolvectl", &["domain", &self.tunnel, "~."])?;
-            return tool("resolvectl", &["default-route", &self.tunnel, "yes"]);
+            self.using_resolved = true;
+            self.set_tunnel_dns()?;
+            return self.keep_dns();
         }
         self.replaced_resolv_conf = true;
         self.keep_dns()
     }
 
-    /// Whoever manages the network may have written the DNS servers of a new one.
+    /// Keeps our tunnel as the sole catch-all DNS resolver. Under `systemd-resolved`, another
+    /// interface with `~.` receives every query in parallel with ours; under `/etc/resolv.conf`,
+    /// another daemon may overwrite the file at any time.
     pub fn keep_dns(&mut self) -> io::Result<()> {
-        if !self.replaced_resolv_conf || is_ours(&fs::read_to_string(RESOLV_CONF)?) {
+        if self.using_resolved {
+            return self.keep_resolved_dns();
+        }
+        if !self.replaced_resolv_conf {
             return Ok(());
         }
-        // Written in place: the file may be a link or a mount point.
-        fs::copy(RESOLV_CONF, RESOLV_CONF_BACKUP)?;
-        fs::write(RESOLV_CONF, our_resolv_conf())
+        keep_resolv_conf(
+            Path::new(RESOLV_CONF),
+            Path::new(RESOLV_CONF_BACKUP),
+            &mut self.resolv_rewrites,
+            &mut self.warned_resolv_fight,
+        )
+    }
+
+    fn keep_resolved_dns(&mut self) -> io::Result<()> {
+        let output = tool_output("resolvectl", &["--no-pager", "domain"])?;
+        let parsed = parse_link_domains(&output);
+        if parsed.global.iter().any(|domain| domain == "~.") && !self.warned_global_catch_all {
+            self.warned_global_catch_all = true;
+            log::warn!("systemd-resolved has a global ~. routing domain; DNS queries may also go to global servers");
+        }
+        let mut changed = false;
+        let has_own = parsed
+            .links
+            .iter()
+            .any(|(name, domains)| name == &self.tunnel && domains.iter().any(|domain| domain == "~."));
+        if !has_own {
+            self.set_tunnel_dns()?;
+            changed = true;
+        }
+        for (interface, original) in parsed.links {
+            if interface == self.tunnel {
+                continue;
+            }
+            let Some(current) = without_catch_all(&original) else { continue };
+            set_link_domains(&interface, &current)?;
+            log::info!("{interface} no longer receives every DNS query");
+            self.restricted.retain(|other| other.interface != interface);
+            self.restricted.push(RestrictedLink { interface, original, current });
+            changed = true;
+        }
+        if changed {
+            let _ = tool("resolvectl", &["flush-caches"]);
+        }
+        Ok(())
     }
 }
 
+fn keep_resolv_conf(
+    resolv_conf: &Path,
+    backup: &Path,
+    rewrites: &mut VecDeque<Instant>,
+    warned_fight: &mut bool,
+) -> io::Result<()> {
+    let content = fs::read_to_string(resolv_conf)?;
+    if is_ours(&content) {
+        return Ok(());
+    }
+    let initial = !backup.exists();
+    if !initial {
+        let now = Instant::now();
+        while rewrites.front().is_some_and(|at| now.saturating_duration_since(*at) >= REWRITE_WINDOW) {
+            rewrites.pop_front();
+        }
+        if rewrites.len() >= MAX_REWRITES {
+            if !*warned_fight {
+                *warned_fight = true;
+                log::warn!(
+                    "another program keeps overwriting {}; pausing rewrites to avoid a loop",
+                    resolv_conf.display()
+                );
+            }
+            return Ok(());
+        }
+        *warned_fight = false;
+        rewrites.push_back(now);
+    }
+    if initial || should_update_backup(&content) {
+        fs::write(backup, &content)?;
+    }
+    // Written in place: the file may be a link or a mount point.
+    fs::write(resolv_conf, our_resolv_conf())
+}
+
 fn restore_resolv_conf() -> io::Result<()> {
-    let original = match fs::read(RESOLV_CONF_BACKUP) {
+    restore_resolv_conf_at(Path::new(RESOLV_CONF), Path::new(RESOLV_CONF_BACKUP))
+}
+
+fn restore_resolv_conf_at(resolv_conf: &Path, backup: &Path) -> io::Result<()> {
+    let original = match fs::read(backup) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         original => original?,
     };
     // Somebody else's newer file is left alone.
-    if is_ours(&fs::read_to_string(RESOLV_CONF)?) {
-        fs::write(RESOLV_CONF, original)?;
+    if is_ours(&fs::read_to_string(resolv_conf)?) {
+        fs::write(resolv_conf, original)?;
     }
-    fs::remove_file(RESOLV_CONF_BACKUP)
+    fs::remove_file(backup)
 }
 
 impl Drop for System {
     fn drop(&mut self) {
+        if self.using_resolved && !self.restricted.is_empty() {
+            match tool_output("resolvectl", &["--no-pager", "domain"]) {
+                Ok(output) => {
+                    let parsed = parse_link_domains(&output);
+                    let mut restored = false;
+                    for RestrictedLink { interface, original, current } in &self.restricted {
+                        let actual = parsed.links.iter().find(|(name, _)| name == interface).map(|(_, d)| d);
+                        // Otherwise the interface is gone or another daemon replaced its domains.
+                        if actual == Some(current) {
+                            if let Err(err) = set_link_domains(interface, original) {
+                                log::warn!("restoring DNS domains of {interface}: {err}");
+                            } else {
+                                restored = true;
+                            }
+                        }
+                    }
+                    if restored {
+                        let _ = tool("resolvectl", &["flush-caches"]);
+                    }
+                }
+                Err(err) => log::warn!("restoring the DNS settings of other links failed: {err}"),
+            }
+        }
         if self.replaced_resolv_conf
             && let Err(err) = restore_resolv_conf()
         {
@@ -342,5 +726,111 @@ mod tests {
     fn nameservers_are_read_from_resolv_conf() {
         let text = "# nameserver 192.0.2.1\nsearch example.com\nnameserver 192.0.2.2\n nameserver\t2001:db8::1 # x\n";
         assert_eq!(parse_nameservers(text), ["192.0.2.2", "2001:db8::1"]);
+    }
+
+    #[test]
+    fn resolved_domains_and_catch_all_are_parsed() {
+        let output = "\
+Global: ~. corp.test
+Link 2 (docker0):
+Link 8 (tailscale0): example.ts.net ~.
+        ~100.in-addr.arpa ~ts.net
+Link 57 (eth0): incus
+";
+        let parsed = parse_link_domains(output);
+        assert_eq!(parsed.global, ["~.", "corp.test"]);
+        assert_eq!(
+            parsed.links,
+            [
+                ("docker0".into(), Vec::<String>::new()),
+                (
+                    "tailscale0".into(),
+                    vec!["example.ts.net".into(), "~.".into(), "~100.in-addr.arpa".into(), "~ts.net".into()],
+                ),
+                ("eth0".into(), vec!["incus".into()]),
+            ]
+        );
+        assert_eq!(
+            without_catch_all(&parsed.links[1].1),
+            Some(vec!["example.ts.net".into(), "~100.in-addr.arpa".into(), "~ts.net".into()])
+        );
+        assert_eq!(without_catch_all(&["~.".into()]), Some(Vec::new()));
+        assert_eq!(without_catch_all(&parsed.links[2].1), None);
+        assert_eq!(without_catch_all(&[]), None);
+    }
+
+    #[test]
+    fn resolved_link_dns_is_parsed() {
+        let output =
+            "Link 57 (eth0): 10.177.62.1 1.1.1.1#cloudflare-dns.com\n        2001:4860:4860::8888#dns.google\n";
+        assert_eq!(parse_link_dns(output), ["10.177.62.1", "1.1.1.1", "2001:4860:4860::8888"]);
+        assert!(parse_link_dns("Link 2 (docker0):\n").is_empty());
+    }
+
+    #[test]
+    fn resolv_conf_backup_is_preserved_and_loop_bounded() {
+        let dir = std::env::temp_dir().join(format!("simplevpn-resolv-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let resolv = dir.join("resolv.conf");
+        let backup = dir.join("resolv.conf.simplevpn");
+        let mut rewrites = VecDeque::new();
+        let mut warned = false;
+
+        fs::write(&resolv, "nameserver 192.0.2.1\n").unwrap();
+        keep_resolv_conf(&resolv, &backup, &mut rewrites, &mut warned).unwrap();
+        assert!(is_ours(&fs::read_to_string(&resolv).unwrap()));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "nameserver 192.0.2.1\n");
+        assert!(rewrites.is_empty());
+
+        // Tailscale overwriting resolv.conf is reverted without clobbering the physical backup.
+        fs::write(&resolv, "# resolv.conf(5) file generated by tailscale\nnameserver 100.100.100.100\n").unwrap();
+        keep_resolv_conf(&resolv, &backup, &mut rewrites, &mut warned).unwrap();
+        assert!(is_ours(&fs::read_to_string(&resolv).unwrap()));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "nameserver 192.0.2.1\n");
+
+        // A real network change updates the backup so restore and uplink lookup use it.
+        fs::write(&resolv, "nameserver 198.51.100.2\n").unwrap();
+        keep_resolv_conf(&resolv, &backup, &mut rewrites, &mut warned).unwrap();
+        assert!(is_ours(&fs::read_to_string(&resolv).unwrap()));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "nameserver 198.51.100.2\n");
+
+        // Rapid repeated overwrites stop after MAX_REWRITES instead of looping forever.
+        for _ in 0..MAX_REWRITES {
+            fs::write(&resolv, "nameserver 100.100.100.100\n").unwrap();
+            keep_resolv_conf(&resolv, &backup, &mut rewrites, &mut warned).unwrap();
+        }
+        assert!(warned);
+        assert!(!is_ours(&fs::read_to_string(&resolv).unwrap()));
+
+        // Restore replaces our file and removes the backup.
+        fs::write(&resolv, our_resolv_conf()).unwrap();
+        restore_resolv_conf_at(&resolv, &backup).unwrap();
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), "nameserver 198.51.100.2\n");
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inotify_observes_atomic_rename_in_parent_dir() {
+        let dir = std::env::temp_dir().join(format!("simplevpn-inotify-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("resolv.conf");
+        let temp = dir.join("resolv.conf.tmp");
+        fs::write(&target, "nameserver 192.0.2.1\n").unwrap();
+
+        let fd = unsafe { OwnedFd::from_raw_fd(libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC)) };
+        let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }.unwrap();
+        let mut watch = DnsWatch { fd, targets: Vec::new(), resolved: false };
+        let mask = libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_CLOSE_WRITE | libc::IN_MODIFY;
+        assert!(watch.try_add(&dir, mask, Some(OsStr::new("resolv.conf"))));
+
+        fs::write(&temp, "nameserver 100.100.100.100\n").unwrap();
+        fs::rename(&temp, &target).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), watch.changed()).await.unwrap().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

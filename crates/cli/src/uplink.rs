@@ -110,8 +110,8 @@ fn network_identity(ip: IpAddr) -> Option<IpAddr> {
     }
 }
 
-fn nameservers() -> Vec<SocketAddr> {
-    let servers = system::nameservers().unwrap_or_else(|err| {
+fn nameservers(interfaces: &[&str]) -> Vec<SocketAddr> {
+    let servers = system::nameservers(interfaces).unwrap_or_else(|err| {
         log::warn!("reading DNS servers: {err}");
         Vec::new()
     });
@@ -140,7 +140,7 @@ impl Tracker {
     /// Ties every outer socket to the uplink, whatever the routing table says. Names are looked
     /// up there as well, because the system resolver asks through the tunnel.
     pub fn outside(self: &Arc<Self>, nameserver: Option<SocketAddr>) -> Outside {
-        let tracker = self.clone();
+        let (tracker, same) = (self.clone(), self.clone());
         Outside::with_nameservers(
             Arc::new(move |socket, addr: SocketAddr| {
                 let uplink = tracker.uplink.lock().unwrap();
@@ -149,7 +149,11 @@ impl Tracker {
             }),
             Arc::new(move || match nameserver {
                 Some(server) => vec![server],
-                None => nameservers(),
+                None => {
+                    let uplink = same.uplink.lock().unwrap().clone();
+                    let interfaces: Vec<&str> = uplink.interfaces().collect();
+                    nameservers(&interfaces)
+                }
             }),
         )
     }

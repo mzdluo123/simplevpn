@@ -2,8 +2,10 @@
 //! and Windows sends DNS queries through all of them at once, so routes are not enough.
 
 use std::{
+    collections::HashMap,
     io,
     ptr::{null, null_mut},
+    sync::Mutex,
 };
 
 use windows_sys::{
@@ -17,8 +19,8 @@ use windows_sys::{
             FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_PORT,
             FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0, FwpmEngineClose0,
-            FwpmEngineOpen0, FwpmFilterAdd0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0,
-            FwpmTransactionBegin0, FwpmTransactionCommit0,
+            FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0,
+            FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
         },
         Networking::WinSock::{IPPROTO_ICMPV6, IPPROTO_UDP},
         System::Rpc::RPC_C_AUTHN_WINNT,
@@ -36,10 +38,15 @@ const NEIGHBOUR_DISCOVERY: [u16; 3] = [133, 135, 136];
 
 /// Blocks outbound connections outside of the tunnel until dropped. The rules belong to a
 /// dynamic session, so they also vanish when the process dies.
-pub struct Firewall(HANDLE);
+pub struct Firewall {
+    engine: HANDLE,
+    /// Extra virtual interfaces (e.g. Tailscale Wintun) permitted dynamically: LUID -> [v4, v6] filter IDs.
+    extra: Mutex<HashMap<u64, [u64; 2]>>,
+}
 
-// SAFETY: the engine handle may be used from any thread.
+// SAFETY: the engine handle may be used from any thread; dynamic filter updates serialize on `extra`.
 unsafe impl Send for Firewall {}
+unsafe impl Sync for Firewall {}
 
 /// The memory behind pointers in `value` must outlive the condition.
 fn condition(field: GUID, kind: i32, value: FWP_CONDITION_VALUE0_0) -> FWPM_FILTER_CONDITION0 {
@@ -88,7 +95,7 @@ impl Firewall {
         let mut handle = null_mut();
         // SAFETY: `session` and the name it points to outlive the call.
         check(unsafe { FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut handle) })?;
-        let firewall = Self(handle);
+        let firewall = Self { engine: handle, extra: Mutex::new(HashMap::new()) };
 
         // The highest sublayer weight; within it, permitting filters outweigh the blocking one.
         let sublayer =
@@ -102,6 +109,62 @@ impl Firewall {
         // SAFETY: the handle has an open transaction. Without a commit, closing discards it.
         check(unsafe { FwpmTransactionCommit0(handle) })?;
         Ok(firewall)
+    }
+
+    /// Synchronizes extra permitted virtual interfaces (such as Tailscale's Wintun adapter).
+    /// Physical adapters remain blocked; Tailscale's outer traffic follows SimpleVPN's default route.
+    pub fn set_extra_interfaces(&self, luids: &[u64]) -> io::Result<()> {
+        let mut extra = self.extra.lock().unwrap();
+        let to_remove: Vec<u64> = extra.keys().copied().filter(|luid| !luids.contains(luid)).collect();
+        let to_add: Vec<u64> = luids.iter().copied().filter(|luid| !extra.contains_key(luid)).collect();
+        if to_remove.is_empty() && to_add.is_empty() {
+            return Ok(());
+        }
+        let mut name = wide(NAME);
+        let display = FWPM_DISPLAY_DATA0 { name: name.as_mut_ptr(), description: null_mut() };
+        // SAFETY: `self.engine` is open and `extra` serializes transactions.
+        check(unsafe { FwpmTransactionBegin0(self.engine, 0) })?;
+        let result = (|| -> io::Result<Vec<(u64, [u64; 2])>> {
+            for luid in &to_remove {
+                if let Some(ids) = extra.get(luid) {
+                    for id in ids {
+                        // SAFETY: `id` was returned by `FwpmFilterAdd0` on this session.
+                        check(unsafe { FwpmFilterDeleteById0(self.engine, *id) })?;
+                    }
+                }
+            }
+            let mut added = Vec::with_capacity(to_add.len());
+            for mut luid in to_add {
+                let interface = condition(
+                    FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                    FWP_UINT64,
+                    FWP_CONDITION_VALUE0_0 { uint64: &mut luid },
+                );
+                let v4 = self.add(&FWPM_LAYER_ALE_AUTH_CONNECT_V4, display, FWP_ACTION_PERMIT, &[interface])?;
+                let v6 = self.add(&FWPM_LAYER_ALE_AUTH_CONNECT_V6, display, FWP_ACTION_PERMIT, &[interface])?;
+                added.push((luid, [v4, v6]));
+            }
+            // SAFETY: open transaction started above.
+            check(unsafe { FwpmTransactionCommit0(self.engine) })?;
+            Ok(added)
+        })();
+        match result {
+            Ok(added) => {
+                for luid in to_remove {
+                    extra.remove(&luid);
+                }
+                for (luid, ids) in added {
+                    log::info!("permitting virtual interface LUID {luid:#x} alongside SimpleVPN");
+                    extra.insert(luid, ids);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // SAFETY: rolls back the failed transaction so the session stays usable.
+                unsafe { FwpmTransactionAbort0(self.engine) };
+                Err(err)
+            }
+        }
     }
 
     fn add_rules(&self, mut tunnel: u64, display: FWPM_DISPLAY_DATA0) -> io::Result<()> {
@@ -144,14 +207,14 @@ impl Firewall {
         Ok(())
     }
 
-    /// Adds a filter that applies when all `conditions` match.
+    /// Adds a filter that applies when all `conditions` match and returns its platform ID.
     fn add(
         &self,
         layer: &GUID,
         display: FWPM_DISPLAY_DATA0,
         action: FWP_ACTION_TYPE,
         conditions: &[FWPM_FILTER_CONDITION0],
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         let weight = if action == FWP_ACTION_PERMIT { 15 } else { 0 };
         let filter = FWPM_FILTER0 {
             displayData: display,
@@ -163,14 +226,16 @@ impl Firewall {
             action: FWPM_ACTION0 { r#type: action, ..Default::default() },
             ..Default::default()
         };
+        let mut id = 0u64;
         // SAFETY: the filter and everything it points to are valid and only read.
-        check(unsafe { FwpmFilterAdd0(self.0, &filter, null_mut(), null_mut()) })
+        check(unsafe { FwpmFilterAdd0(self.engine, &filter, null_mut(), &mut id) })?;
+        Ok(id)
     }
 }
 
 impl Drop for Firewall {
     fn drop(&mut self) {
         // SAFETY: opened in `block_outside`. Closing a dynamic session deletes its rules.
-        unsafe { FwpmEngineClose0(self.0) };
+        unsafe { FwpmEngineClose0(self.engine) };
     }
 }

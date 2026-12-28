@@ -116,7 +116,7 @@ pub fn default_interface(v4: bool) -> io::Result<Option<String>> {
 
 /// DNS servers of the preferred service, chosen by the user or else by the network. The global
 /// ones may belong to another VPN and be out of reach from the physical interface.
-pub fn nameservers() -> io::Result<Vec<String>> {
+pub fn nameservers(_interfaces: &[&str]) -> io::Result<Vec<String>> {
     let store = open_store()?;
     let service = [GLOBAL_V4, GLOBAL_V6].iter().find_map(|key| read_text(&store, key, "PrimaryService"));
     let Some(service) = service else { return Ok(Vec::new()) };
@@ -203,9 +203,9 @@ impl Watch {
         }
     }
 
-    pub async fn changed(&mut self) -> io::Result<()> {
+    pub async fn changed(&mut self) -> io::Result<bool> {
         self.0.notified().await;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -349,7 +349,7 @@ mod tests {
                 kind(&interface);
             }
         }
-        for server in nameservers().unwrap() {
+        for server in nameservers(&[]).unwrap() {
             assert!(server.split('%').next().unwrap().parse::<std::net::IpAddr>().is_ok(), "{server}");
         }
     }

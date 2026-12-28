@@ -18,11 +18,11 @@ use windows_sys::Win32::{
     NetworkManagement::{
         IpHelper::{
             CancelMibChangeNotify2, ConvertInterfaceAliasToLuid, FreeMibTable, GAA_FLAG_SKIP_ANYCAST,
-            GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIfEntry2, GetIpForwardTable2,
-            GetIpInterfaceEntry, GetUnicastIpAddressTable, IF_TYPE_IEEE80211, IF_TYPE_PROP_VIRTUAL,
+            GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIfEntry2, GetIfTable2,
+            GetIpForwardTable2, GetIpInterfaceEntry, GetUnicastIpAddressTable, IF_TYPE_IEEE80211, IF_TYPE_PROP_VIRTUAL,
             IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IF_TYPE_WWANPP, IF_TYPE_WWANPP2, IP_ADAPTER_ADDRESSES_LH,
-            MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
-            NotifyRouteChange2,
+            MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+            NotifyIpInterfaceChange, NotifyRouteChange2,
         },
         Ndis::{IfOperStatusUp, NET_LUID_LH},
     },
@@ -202,6 +202,89 @@ fn nameservers(luids: &[u64]) -> io::Result<Vec<SocketAddr>> {
         }
     }
     found.dedup();
+    Ok(found)
+}
+
+/// Finds Tailscale Wintun adapters so inner tailnet traffic (100.64.0.0/10, MagicDNS, subnet
+/// routes) can be permitted by WFP while physical adapters stay blocked. Tailscale's own outer
+/// traffic follows SimpleVPN's metric-0 default route and rides inside the SimpleVPN tunnel.
+pub fn tailscale_interfaces(tunnel: u64) -> io::Result<Vec<u64>> {
+    let mut table: *mut MIB_IF_TABLE2 = null_mut();
+    // SAFETY: `table` receives an allocation that `Table` frees.
+    check(unsafe { GetIfTable2(&mut table) })?;
+    let table = Table(table);
+    // SAFETY: the table holds `NumEntries` rows.
+    let rows = unsafe {
+        std::slice::from_raw_parts((&raw const (*table.0).Table).cast::<MIB_IF_ROW2>(), (*table.0).NumEntries as usize)
+    };
+    let mut found = Vec::new();
+    for row in rows {
+        // SAFETY: a LUID is always valid as an integer.
+        let luid = unsafe { row.InterfaceLuid.Value };
+        if luid == tunnel || row.Type != IF_TYPE_PROP_VIRTUAL {
+            continue;
+        }
+        let end = row.Description.iter().position(|&c| c == 0).unwrap_or(row.Description.len());
+        let description = String::from_utf16_lossy(&row.Description[..end]);
+        if description.contains("Tailscale Tunnel") {
+            found.push(luid);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    Ok(found)
+}
+
+/// DNS search suffixes configured on the given adapters (used to preserve Tailscale MagicDNS
+/// when stripping Tailscale's catch-all `.` NRPT rule).
+pub fn adapter_dns_suffixes(luids: &[u64]) -> io::Result<Vec<String>> {
+    if luids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    let mut buffer = vec![0u64; 15 * 1024 / 8];
+    loop {
+        let mut size = size_of_val(&*buffer) as u32;
+        // SAFETY: `size` is the size of the buffer in bytes.
+        let code =
+            unsafe { GetAdaptersAddresses(AF_UNSPEC.into(), flags, null_mut(), buffer.as_mut_ptr().cast(), &mut size) };
+        if code != ERROR_BUFFER_OVERFLOW {
+            check(code)?;
+            break;
+        }
+        buffer.resize((size as usize).div_ceil(8), 0);
+    }
+    let mut found = Vec::new();
+    let mut next: *const IP_ADAPTER_ADDRESSES_LH = buffer.as_ptr().cast();
+    // SAFETY: on success the buffer starts with a list whose pointers stay inside the buffer.
+    while let Some(adapter) = unsafe { next.as_ref() } {
+        next = adapter.Next;
+        // SAFETY: a LUID is always valid as an integer.
+        if !luids.contains(&unsafe { adapter.Luid.Value }) {
+            continue;
+        }
+        if !adapter.DnsSuffix.is_null() {
+            // SAFETY: `DnsSuffix` is a NUL-terminated UTF-16 string inside the buffer.
+            let mut len = 0usize;
+            while unsafe { *adapter.DnsSuffix.add(len) } != 0 {
+                len += 1;
+            }
+            let suffix = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(adapter.DnsSuffix, len) });
+            if !suffix.is_empty() && !found.contains(&suffix) {
+                found.push(suffix);
+            }
+        }
+        let mut suffix_node = adapter.FirstDnsSuffix;
+        // SAFETY: `FirstDnsSuffix` is a linked list inside the buffer.
+        while let Some(node) = unsafe { suffix_node.as_ref() } {
+            suffix_node = node.Next;
+            let end = node.String.iter().position(|&c| c == 0).unwrap_or(node.String.len());
+            let suffix = String::from_utf16_lossy(&node.String[..end]);
+            if !suffix.is_empty() && !found.contains(&suffix) {
+                found.push(suffix);
+            }
+        }
+    }
     Ok(found)
 }
 

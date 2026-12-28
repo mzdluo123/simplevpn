@@ -16,7 +16,9 @@ use tokio::{
 use tunnel_core::{Engine, EngineConfig, ErrorCode, Platform, Profile, Status};
 
 use crate::{
-    device::{Device, MTU},
+    device::{Device, MTU, sync_coexistence},
+    firewall::Firewall,
+    nrpt::{Nrpt, NrptWatch},
     storage::Storage,
     uplink::{Interface, Tracker, Watch},
 };
@@ -90,6 +92,7 @@ pub struct Tunnel {
     listener: Arc<Listener>,
     reader: thread::JoinHandle<()>,
     network: JoinHandle<()>,
+    nrpt_watch: Option<NrptWatch>,
     interactive: bool,
 }
 
@@ -123,7 +126,14 @@ impl Tunnel {
             ErrorCode::Internal
         };
         let changed = Arc::new(Notify::new());
-        let watch = Watch::new(changed).map_err(internal)?;
+        let watch = Watch::new(changed.clone()).map_err(internal)?;
+        let nrpt_watch = match NrptWatch::new(changed) {
+            Ok(watch) => Some(watch),
+            Err(err) => {
+                log::warn!("watching NRPT changes failed: {err}");
+                None
+            }
+        };
         let tracker = Tracker::new(device.luid(), interface);
         let listener = Arc::new(Listener { platform, may_save: Mutex::new(true) });
         let engine = Engine::start(config, listener.clone(), tracker.outside(nameserver), device.sink())?;
@@ -136,8 +146,11 @@ impl Tunnel {
             }
         });
         let reader = reader.map_err(internal)?;
-        let network = tokio::spawn(follow_network(watch, tracker.clone(), engine.clone()));
-        Ok(Self { engine, device, tracker, listener, reader, network, interactive: true })
+        let luid = device.luid();
+        let firewall = device.firewall();
+        let nrpt = device.nrpt();
+        let network = tokio::spawn(follow_network(watch, luid, firewall, nrpt, tracker.clone(), engine.clone()));
+        Ok(Self { engine, device, tracker, listener, reader, network, nrpt_watch, interactive: true })
     }
 
     pub fn engine(&self) -> &Arc<Engine> {
@@ -154,8 +167,11 @@ impl Tunnel {
     }
 
     /// Closes all connections and removes the interface. Blocks.
-    pub fn stop(self) {
+    pub fn stop(mut self) {
+        // Stop watching NRPT and restore rules synchronously before the process can exit.
+        drop(self.nrpt_watch.take());
         self.network.abort();
+        self.device.restore_nrpt();
         *self.listener.may_save.lock().unwrap() = false;
         self.engine.stop();
         self.device.shutdown();
@@ -163,10 +179,18 @@ impl Tunnel {
     }
 }
 
-async fn follow_network(watch: Watch, tracker: Arc<Tracker>, engine: Arc<Engine>) {
+async fn follow_network(
+    watch: Watch,
+    tunnel: u64,
+    firewall: Arc<Firewall>,
+    nrpt: Arc<Nrpt>,
+    tracker: Arc<Tracker>,
+    engine: Arc<Engine>,
+) {
     loop {
         watch.changed().await;
         tokio::time::sleep(DEBOUNCE).await;
+        sync_coexistence(tunnel, &firewall, &nrpt);
         tracker.refresh(&engine);
     }
 }
