@@ -381,8 +381,9 @@ ping_seconds = {{ wifi = {PING}, cellular = {PING} }}
         assert (done.returncode == 0) == ok, done.stdout + done.stderr
         return done.stdout + done.stderr
 
-    def start_client(self, env=None, options=()):
-        cmd = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", *options, "--profile", self.tmp / "profile.json", "run"]
+    def start_client(self, env=None, options=(), command="run"):
+        cmd = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", *options, "--profile", self.tmp / "profile.json"]
+        cmd.append(command)
         self.client = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, env=env)
         client = self.client
         threading.Thread(target=lambda: [self.lines.put(line) for line in client.stdout], daemon=True).start()
@@ -1057,6 +1058,110 @@ def test_ipv6_through_the_tunnel(w):
     with client_socket(socket.SOCK_DGRAM, socket.AF_INET6) as sock:
         sock.sendto(b"six", ("2600::2", 7))
         assert sock.recvfrom(10)[0] == b"six"
+
+
+def test_up_configures_and_restores_the_system(w):
+    # The server is only known by name, which the system resolver would look up in the tunnel.
+    w.bootstrap = w.admin("bootstrap", "--address", "vpn.example.com").split()[0]
+    names = PublicDns("10.0.0.1")
+    options = ["--nameserver", "10.0.0.1:53"]
+
+    def sign_in():
+        w.login(options=options)
+        profile = w.profile()
+        profile["config"]["endpoints"] = profile["bootstrap"]["endpoints"]
+        (w.tmp / "profile.json").write_text(json.dumps(profile))
+
+    w.stop_client()
+    sign_in()
+    ip("cli", "link", "del", "tun0")
+    ip("cli", "route", "add", "default", "via", "10.0.0.1")
+    sh("mount", "-t", "tmpfs", "tmpfs", "/etc")
+    resolv_conf, backup = Path("/etc/resolv.conf"), Path("/etc/resolv.conf.simplevpn")
+    original = "nameserver 10.0.0.1\n"
+    resolv_conf.write_text(original)
+
+    def rp_filter(value=None):
+        # A process of its own, because /proc/sys/net shows the namespace of the main thread.
+        action = "cat" if value is None else f"echo {value} >"
+        command = ["ip", "netns", "exec", "cli", "sh", "-c", f"{action} /proc/sys/net/ipv4/conf/tombox/rp_filter"]
+        return sh(*command, capture_output=True, text=True).stdout.strip()
+
+    def tunnel_exists():
+        return subprocess.run(["ip", "-n", "cli", "link", "show", "simplevpn"], capture_output=True).returncode == 0
+
+    def echo_soon():
+        end = time.monotonic() + 10
+        while "198.18.0.2" not in resolv_conf.read_text() and time.monotonic() < end:
+            time.sleep(0.05)
+        while True:
+            try:
+                return echo_works(2)
+            except OSError:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.2)
+
+    rp_filter(1)
+    names.queries.clear()
+    w.drain()
+    w.start_client(command="up")
+    echo_soon()
+    assert "nameserver 198.18.0.2" in resolv_conf.read_text() and backup.read_text() == original
+    with client_socket(socket.SOCK_DGRAM) as sock:
+        sock.sendto(dns_query(1, "up.example.com"), ("198.18.0.2", 53))
+        assert sock.recv(4096).endswith(socket.inet_aton(INET))
+    assert rp_filter() == "2"
+    assert {name for name, _ in names.queries} == {"vpn.example.com"}, names.queries
+
+    # Another address breaks the old connections, and losing the route pauses the tunnel.
+    old = connect(5228)
+    old.sendall(b"a")
+    old.recv(1)
+    ip("cli", "addr", "add", "10.0.0.4/24", "dev", "tombox")
+    time.sleep(1.5)
+    old.sendall(b"b")
+    assert old.recv(1) == b"b", "an additional address does no harm"
+    w.drain()
+    ip("cli", "route", "del", "default")
+    expect_reset(lambda: old.recv(1))
+    w.wait_for("waitingNetwork")
+    # The next network comes with other DNS servers, written by its manager.
+    original = "# new network\nnameserver 10.0.0.1\n"
+    resolv_conf.write_text(original)
+    names.queries.clear()
+    ip("cli", "route", "add", "default", "via", "10.0.0.1")
+    w.wait_for('"connected"')
+    echo_works()
+    assert "nameserver 198.18.0.2" in resolv_conf.read_text() and backup.read_text() == original
+    assert ("vpn.example.com", 1) in names.queries, "looked up again in the new network"
+
+    # Nothing but the backup may be left after a crash, and the next start uses it.
+    w.client.kill()
+    w.client.wait()
+    assert not tunnel_exists() and backup.exists()
+    w.start_client(command="up")
+    echo_soon()
+    assert backup.read_text() == original
+    w.client.terminate()
+    assert w.client.wait(5) == 0
+    assert not tunnel_exists() and not backup.exists() and resolv_conf.read_text() == original
+
+    # A revoked device must not keep the computer offline.
+    w.start_client(command="up")
+    echo_soon()
+    w.admin("device", "revoke", w.profile()["device_id"])
+    for _ in range(3):
+        with contextlib.suppress(OSError):
+            echo_works(2)
+    assert w.client.wait(20) != 0
+    assert not tunnel_exists() and resolv_conf.read_text() == original
+
+    sign_in()
+    device = w.profile()["device_id"]
+    command = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", *options, "--profile", w.tmp / "profile.json", "logout"]
+    sh(*command)
+    assert device not in w.admin("device", "list", "alice") and not (w.tmp / "profile.json").exists()
 
 
 def test_wrong_passwords_and_device_limit(w):

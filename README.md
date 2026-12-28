@@ -1,6 +1,6 @@
 # SimpleVPN
 
-一套省电优先的隧道 VPN：Android、iOS、macOS、Windows 客户端，加一个 Linux 服务器。界面用 Flutter，核心和服务器用 Rust。
+一套省电优先的隧道 VPN：Android、iOS、macOS、Windows 客户端，Linux 和 macOS 的命令行客户端，加一个 Linux 服务器。界面用 Flutter，核心和服务器用 Rust。
 
 它为这样的网络设计：只放行 TCP，中间盒要求 HTTP Upgrade。设备的全部流量都进隧道，用户只需要用户名和密码。
 
@@ -43,6 +43,7 @@ flowchart LR
 | 核心、服务器 | 单元测试和端到端测试；在 Debian 12 容器中安装和运行 | 真实的中间盒和运营商网络 |
 | Android | 模拟器：登录、上网、换网、关闭界面后继续运行、升级后自动重连、吊销、退出登录 | 真机耗电、Doze 下的推送、“屏蔽未使用 VPN 的连接” |
 | Windows | 编译、单元测试、界面与服务的通信、安装脚本编译 | Wintun、路由、WFP 规则、睡眠唤醒、实际安装 |
+| 命令行 | Linux：端到端测试，包括路由、DNS、换网和崩溃后恢复；macOS：编译、登录 | systemd-resolved；macOS 上的 `up`（utun、路由、DNS） |
 | iOS、macOS | Xcode 编译（未签名）、应用启动；在 macOS 和 iOS 模拟器上，核心与真实服务器的通信 | 签名、网络扩展、路由、在设备上运行 |
 
 ## 部署服务器
@@ -186,6 +187,27 @@ scripts\build-windows.ps1 [-CertificateThumbprint <指纹>]
 
 需要 Mac 和付费的 Apple 开发者账号。签名、分发和首次编译要检查的事项见 [app/apple/README.md](app/apple/README.md)。
 
+### 命令行（Linux 和 macOS）
+
+只需要 Rust。macOS 上不需要 Apple 开发者账号和签名，因为 root 可以直接创建 `utun` 接口：
+
+```bash
+cargo build --release -p tunnel-cli
+cd target/release
+./tunnel-cli login --bootstrap '<引导链接>' --user alice   # 提示输入密码，生成 profile.json
+sudo ./tunnel-cli up                                     # 全部流量进隧道，按 Ctrl-C 断开
+./tunnel-cli logout                                      # 从账号中移除这台设备，并删除 profile.json
+```
+
+- `profile.json` 在当前目录，用 `--profile <路径>` 更换。它含有未加密的设备私钥，只有所有者能读。
+- 外层连接走系统的默认网络，换网时自动跟随；用 `--interface <接口>` 固定。
+- 服务器入口是域名时，`up` 直接向当前网络的 DNS 服务器查询，不经过隧道。如果系统 DNS 是本机代理（`127.0.0.1` 之类），要用
+  `--nameserver <IP>:53` 指定一个。
+- 与图形客户端不同，局域网设备仍然可以直接访问，更具体的路由（例如其他 VPN 的）也继续有效。
+- 进程退出后，接口、路由和 DNS 设置都会消失。只有不使用 systemd-resolved 的 Linux 例外：DNS 写在 `/etc/resolv.conf` 里，
+  进程被强行杀死后要再运行一次 `up`，或用 `/etc/resolv.conf.simplevpn` 恢复。
+- Linux 上需要 `iproute2`。
+
 ## 开发
 
 | 目录 | 内容 |
@@ -195,7 +217,7 @@ scripts\build-windows.ps1 [-CertificateThumbprint <指纹>]
 | `crates/ffi` | [C 接口](crates/ffi/include/tunnel.h)和 Android JNI |
 | `crates/winsvc` | Windows 系统服务 |
 | `crates/server` | Linux 服务器和管理命令 |
-| `crates/cli` | Linux 命令行客户端，用来测试核心 |
+| `crates/cli` | Linux 和 macOS 的命令行客户端，也用来测试核心 |
 | `vendor/ipstack` | 带 RST 补丁的 ipstack，改动见 [PATCH.md](vendor/ipstack/PATCH.md) |
 | `app` | Flutter 界面和各平台的系统层 |
 | `deploy`、`installer`、`scripts` | 部署文件、Windows 安装程序、构建脚本 |

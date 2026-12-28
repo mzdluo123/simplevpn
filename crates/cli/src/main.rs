@@ -1,15 +1,24 @@
-//! Command line client for Linux. It drives the same core as the apps, with standard input
-//! standing in for the system layer's events.
+//! Command line client for Linux and macOS. It drives the same core as the apps.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod client;
 #[cfg(target_os = "linux")]
-mod linux;
+#[path = "linux.rs"]
+mod system;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod system;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod up;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod uplink;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> std::process::ExitCode {
-    linux::main()
+    client::main()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() {
-    eprintln!("the command line client supports Linux only");
+    eprintln!("the command line client supports Linux and macOS only");
 }

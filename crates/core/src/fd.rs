@@ -1,4 +1,4 @@
-//! Packet transport over a TUN file descriptor (Linux and Android).
+//! Packet transport over a TUN file descriptor (Linux, Android and macOS).
 
 use std::{
     io,
@@ -28,10 +28,42 @@ fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_vendor = "apple"))]
 fn read(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: `buf` is valid for writes of its length.
     let len = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
     if len < 0 { Err(io::Error::last_os_error()) } else { Ok(len as usize) }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn write(fd: &OwnedFd, packet: &[u8]) {
+    // SAFETY: `packet` is valid for reads of its length.
+    unsafe { libc::write(fd.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
+}
+
+/// A utun interface puts the address family in front of every packet.
+#[cfg(target_vendor = "apple")]
+fn read(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
+    let mut family = [0u8; 4];
+    let parts = [
+        libc::iovec { iov_base: family.as_mut_ptr().cast(), iov_len: family.len() },
+        libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() },
+    ];
+    // SAFETY: both parts are valid for writes of their length.
+    let len = unsafe { libc::readv(fd.as_raw_fd(), parts.as_ptr(), 2) };
+    if len < 0 { Err(io::Error::last_os_error()) } else { Ok((len as usize).saturating_sub(family.len())) }
+}
+
+#[cfg(target_vendor = "apple")]
+fn write(fd: &OwnedFd, packet: &[u8]) {
+    let Some(first) = packet.first() else { return };
+    let family = (if first >> 4 == 6 { libc::AF_INET6 } else { libc::AF_INET } as u32).to_be_bytes();
+    let parts = [
+        libc::iovec { iov_base: family.as_ptr().cast_mut().cast(), iov_len: family.len() },
+        libc::iovec { iov_base: packet.as_ptr().cast_mut().cast(), iov_len: packet.len() },
+    ];
+    // SAFETY: both parts are valid for reads of their length, and are not written to.
+    unsafe { libc::writev(fd.as_raw_fd(), parts.as_ptr(), 2) };
 }
 
 impl FdDevice {
@@ -45,8 +77,7 @@ impl FdDevice {
         let device = self.clone();
         Arc::new(move |packet| {
             if let Some(fd) = &*device.fd.read().unwrap() {
-                // SAFETY: `packet` is valid for reads of its length.
-                unsafe { libc::write(fd.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
+                write(fd, packet);
             }
         })
     }
