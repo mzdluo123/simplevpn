@@ -204,6 +204,8 @@ sudo ./tunnel-cli up                                     # 全部流量进隧道
 - 服务器入口是域名时，`up` 直接向当前网络的 DNS 服务器查询，不经过隧道。如果系统 DNS 是本机代理（`127.0.0.1` 之类），要用
   `--nameserver <IP>:53` 指定一个。
 - 与图形客户端不同，局域网设备仍然可以直接访问，更具体的路由（例如其他 VPN 的）也继续有效。
+- macOS 上，其他 VPN（例如 Tailscale）的 DNS 在运行期间只负责它自己的域名，其余查询都进隧道，正常退出时还原。如果进程被强行杀死，
+  重新连接那个 VPN 即可恢复它的 DNS 设置。
 - 进程退出后，接口、路由和 DNS 设置都会消失。只有不使用 systemd-resolved 的 Linux 例外：DNS 写在 `/etc/resolv.conf` 里，
   进程被强行杀死后要再运行一次 `up`，或用 `/etc/resolv.conf.simplevpn` 恢复。
 - Linux 上需要 `iproute2`。

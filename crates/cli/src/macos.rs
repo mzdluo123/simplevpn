@@ -13,9 +13,8 @@ use std::{
 use core_foundation::{
     array::CFArray,
     base::{CFType, TCFType},
-    dictionary::CFDictionary,
-    number::CFNumber,
-    propertylist::CFPropertyList,
+    dictionary::{CFDictionary, CFMutableDictionary},
+    propertylist::{CFPropertyList, CFPropertyListSubClass},
     runloop::{CFRunLoop, kCFRunLoopCommonModes},
     string::CFString,
 };
@@ -45,6 +44,8 @@ const ROUTES_V6: [&str; 9] =
 const STORE: &str = "simplevpn";
 const GLOBAL_V4: &str = "State:/Network/Global/IPv4";
 const GLOBAL_V6: &str = "State:/Network/Global/IPv6";
+/// A pattern for the DNS settings of all services, among them other VPNs.
+const SERVICES_DNS: &str = "State:/Network/Service/[^/]+/DNS";
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
@@ -139,7 +140,37 @@ pub fn kind(interface: &str) -> Network {
     }
 }
 
-/// Signals changes of addresses and of the preferred interface.
+/// Leaves DNS settings only the domains they name. None if they do not match every query.
+fn without_catch_all(settings: &CFDictionary) -> Option<CFDictionary> {
+    // SAFETY: the keys are strings, and the values of a property list are CoreFoundation objects.
+    let settings: CFDictionary<CFString, CFType> =
+        unsafe { CFDictionary::wrap_under_get_rule(settings.as_concrete_TypeRef()) };
+    let list = |name| -> Option<Vec<CFType>> {
+        let list = settings.find(CFString::from_static_string(name))?.downcast::<CFArray>()?;
+        // SAFETY: as above.
+        Some(list.iter().map(|item| unsafe { CFType::wrap_under_get_rule(*item) }).collect())
+    };
+    let domains = list("SupplementalMatchDomains")?;
+    let catch_all = |index: usize| {
+        let domain = domains.get(index).and_then(|domain| domain.downcast::<CFString>());
+        domain.is_some_and(|domain| domain.char_len() == 0)
+    };
+    if !(0..domains.len()).any(catch_all) {
+        return None;
+    }
+    let mut result = CFMutableDictionary::from(&settings);
+    // The orders belong to the domains at the same positions.
+    for name in ["SupplementalMatchDomains", "SupplementalMatchOrders"] {
+        if let Some(items) = list(name) {
+            let kept = items.into_iter().enumerate().filter(|(index, _)| !catch_all(*index));
+            let kept: Vec<CFType> = kept.map(|(_, item)| item).collect();
+            result.set(CFString::from_static_string(name), CFArray::from_CFTypes(&kept).as_CFType());
+        }
+    }
+    Some(result.to_immutable().into_untyped())
+}
+
+/// Signals changes of addresses, of the preferred interface and of DNS settings.
 pub struct Watch(Arc<Notify>);
 
 impl Watch {
@@ -152,7 +183,8 @@ impl Watch {
             let context =
                 SCDynamicStoreCallBackContext { callout: |_, _, changed: &mut Arc<Notify>| changed.notify_one(), info };
             let source = SCDynamicStoreBuilder::new(STORE).callback_context(context).build().and_then(|store| {
-                let patterns = ["State:/Network/Global/IPv[46]", "State:/Network/Interface/[^/]+/(IPv[46]|Link)"];
+                let patterns =
+                    ["State:/Network/Global/IPv[46]", "State:/Network/Interface/[^/]+/(IPv[46]|Link)", SERVICES_DNS];
                 let patterns = CFArray::from_CFTypes(&patterns.map(CFString::from_static_string));
                 let watching = store.set_notification_keys(&CFArray::<CFString>::from_CFTypes(&[]), &patterns);
                 watching.then(|| store.create_run_loop_source())?
@@ -177,23 +209,53 @@ impl Watch {
     }
 }
 
-/// Settings of the system that lead traffic into the tunnel. They all disappear with the
-/// process, however it ends.
+/// DNS settings of another service that no longer match every query.
+struct Restricted {
+    key: String,
+    original: CFPropertyList,
+    current: CFPropertyList,
+}
+
+/// Settings of the system that lead traffic into the tunnel. They disappear with the process,
+/// however it ends. Only `restricted` needs an orderly end to be undone.
 pub struct System {
     tunnel: String,
     /// Owns the DNS settings.
     dns: Option<SCDynamicStore>,
+    restricted: Vec<Restricted>,
 }
 
 impl System {
     pub fn new(tunnel: &str) -> Self {
-        Self { tunnel: tunnel.into(), dns: None }
+        Self { tunnel: tunnel.into(), dns: None, restricted: Vec::new() }
     }
 
     pub fn prepare_uplink(&mut self, _: &str) {}
 
-    /// Our entry stays when the network changes.
+    fn dns_key(&self) -> String {
+        format!("State:/Network/Service/simplevpn-{}/DNS", self.tunnel)
+    }
+
+    /// Makes ours the only DNS server for every query. Among several, the system ignores
+    /// SupplementalMatchOrders and prefers an arbitrary one, and that of another VPN may ask the
+    /// physical network. Domains that other services name stay with them. They write their
+    /// settings anew at any time, so this runs after every change.
     pub fn keep_dns(&mut self) -> io::Result<()> {
+        let store = open_store()?;
+        let own = self.dns_key();
+        let Some(keys) = store.get_keys(SERVICES_DNS) else { return Ok(()) };
+        for key in keys.iter().map(|key| key.to_string()).filter(|key| *key != own) {
+            let Some(original) = store.get(key.as_str()) else { continue };
+            let settings = original.downcast::<CFDictionary>();
+            let Some(settings) = settings.and_then(|settings| without_catch_all(&settings)) else { continue };
+            let current = settings.to_CFPropertyList();
+            if !store.set_raw(key.as_str(), &current) {
+                return Err(io::Error::other(format!("changing {key} failed")));
+            }
+            log::info!("{key} no longer receives every DNS query");
+            self.restricted.retain(|other| other.key != key);
+            self.restricted.push(Restricted { key, original, current });
+        }
         Ok(())
     }
 
@@ -209,7 +271,7 @@ impl System {
             }
         }
         self.dns = Some(self.set_dns()?);
-        Ok(())
+        self.keep_dns()
     }
 
     fn set_dns(&self) -> io::Result<SCDynamicStore> {
@@ -221,17 +283,64 @@ impl System {
             (CFString::new("ServerAddresses"), list(&DNS_ADDR.to_string())),
             // The empty domain matches every query.
             (CFString::new("SupplementalMatchDomains"), list("")),
-            // Before those of other VPNs, which may match every query too.
-            (CFString::new("SupplementalMatchOrders"), CFArray::from_CFTypes(&[CFNumber::from(1)]).as_CFType()),
         ]);
-        let key = format!("State:/Network/Service/simplevpn-{}/DNS", self.tunnel);
-        if store.set(key.as_str(), settings.to_untyped()) { Ok(store) } else { Err(failed()) }
+        if store.set(self.dns_key().as_str(), settings.to_untyped()) { Ok(store) } else { Err(failed()) }
+    }
+}
+
+impl Drop for System {
+    fn drop(&mut self) {
+        if self.restricted.is_empty() {
+            return;
+        }
+        let Ok(store) = open_store() else { return log::warn!("restoring the DNS settings of other services failed") };
+        for Restricted { key, original, current } in &self.restricted {
+            // Otherwise the service has ended or replaced them.
+            if store.get(key.as_str()).as_ref() == Some(current) && !store.set_raw(key.as_str(), original) {
+                log::warn!("restoring {key} failed");
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use core_foundation::number::CFNumber;
+
     use super::*;
+
+    fn dns(domains: &[&str], orders: Option<&[i32]>) -> CFDictionary {
+        let domains: Vec<_> = domains.iter().map(|domain| CFString::new(domain)).collect();
+        let servers = CFArray::from_CFTypes(&[CFString::new("100.100.100.100")]);
+        let mut pairs = vec![
+            (CFString::new("ServerAddresses"), servers.as_CFType()),
+            (CFString::new("SupplementalMatchDomains"), CFArray::from_CFTypes(&domains).as_CFType()),
+        ];
+        if let Some(orders) = orders {
+            let orders: Vec<_> = orders.iter().map(|order| CFNumber::from(*order)).collect();
+            pairs.push((CFString::new("SupplementalMatchOrders"), CFArray::from_CFTypes(&orders).as_CFType()));
+        }
+        CFDictionary::from_CFType_pairs(&pairs).into_untyped()
+    }
+
+    #[test]
+    fn other_services_keep_only_the_domains_they_name() {
+        let check = |before: CFDictionary, after: Option<CFDictionary>| {
+            let result = without_catch_all(&before);
+            assert_eq!(result.map(|d| d.to_CFPropertyList()), after.map(|d| d.to_CFPropertyList()));
+        };
+        // As Tailscale sets them.
+        check(dns(&["", "example.ts.net."], None), Some(dns(&["example.ts.net."], None)));
+        check(
+            dns(&["a.example", "", "b.example"], Some(&[1, 2, 3])),
+            Some(dns(&["a.example", "b.example"], Some(&[1, 3]))),
+        );
+        check(dns(&[""], None), Some(dns(&[], None)));
+        // Nothing to change, or each change would cause the next.
+        check(dns(&["example.ts.net."], None), None);
+        check(dns(&[], None), None);
+        check(CFDictionary::from_CFType_pairs(&[] as &[(CFString, CFType)]).into_untyped(), None);
+    }
 
     #[test]
     fn reads_the_network_without_error() {
