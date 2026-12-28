@@ -8,6 +8,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root"/{bin,dev,proc,sys,run,tmp,usr/lib,tests/{e2e,power}}
 cp /usr/bin/busybox /usr/bin/ip /usr/sbin/tc "$root/bin/"
+cp --parents /usr/lib/x86_64-linux-gnu/tc/normal.dist "$root"
 cp "$bin"/tunnel-{cli,server} "$root/bin/"
 cp tests/e2e/run.py "$root/tests/e2e/"
 cp tests/power/guest.py "$root/tests/power/"

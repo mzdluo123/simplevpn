@@ -1,5 +1,7 @@
 # 熄屏推送：避免下行数据刚刷新连接后再保活
 
+> 本文保留早期合成模型和冷启动假设。新实验改用论文参数并计入开窗前的活跃时间，见[校准报告](CALIBRATION.md)。两个实验的负载和统计窗口不同。
+
 **结论**：单条推送连接每 26 秒收到一条通知、服务端按部署初始值 40 秒保活时，133 秒内客户端外层 IPv4 帧从 22 减到 10。三轮都交付了所有消息。按 10 秒尾长回放，估算射频增量能耗下降 33.3%。这不是手机耗电下降 33.3%，也不是任意后台流量的平均收益。
 
 ## 改动
@@ -42,7 +44,7 @@ TCG 调度和并行运行影响延迟，样本不足以判断亚毫秒差异；C
 
 ## 复现
 
-先按[实验室说明](README.md)准备内核并构建候选。在仓库根目录执行，基线使用独立构建目录，不切换当前分支：
+精确复现当时的环境请在 `97a95c17f3` 版本运行以下步骤；新版采集器会保留开窗前的尾部。先按[实验室说明](README.md)准备内核并构建候选。在仓库根目录执行，基线使用独立构建目录，不切换当前分支：
 
 ```bash
 mkdir -p target/power/base-src target/power/runs
@@ -50,7 +52,7 @@ git archive 853b28d | tar -x -C target/power/base-src
 cargo build --locked --release --manifest-path target/power/base-src/Cargo.toml \
   --target-dir target/power/base-bin -p tunnel-server -p tunnel-cli
 out=target/power/runs
-long=(push --duration 133 --period 26 --ping 40)
+long=(push --duration 133 --period 26 --ping 40 --rtt 40)
 tests/power/qemu.sh "${long[@]}" --direct > "$out/direct-long.json"
 for variant in base new; do
   dir=target/release
@@ -58,7 +60,7 @@ for variant in base new; do
   for n in 1 2 3; do
     BIN_DIR=$dir tests/power/qemu.sh "${long[@]}" > "$out/$variant-long$n.json"
   done
-  BIN_DIR=$dir tests/power/qemu.sh push --duration 65 --period 19 --ping 12 > "$out/$variant-sparse.json"
+  BIN_DIR=$dir tests/power/qemu.sh push --duration 65 --period 19 --ping 12 --rtt 40 > "$out/$variant-sparse.json"
 done
 tests/power/report.py --tail 10 "$out"/*.json
 ```

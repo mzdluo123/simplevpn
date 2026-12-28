@@ -1,6 +1,6 @@
 # QEMU 移动网络功耗实验室
 
-用真实 Linux TCP/IP、TUN、`tunnel-cli` 和 `tunnel-server` 产生流量，再离线回放包时间线。适合回答「保活是否产生了本可避免的独立网络活动」，不能测量手机电池。见[推送实验结果和原始轨迹](RESULTS.md)。
+用真实 Linux TCP/IP、TUN、`tunnel-cli` 和 `tunnel-server` 产生流量，再离线回放包时间线。适合回答「保活是否产生了本可避免的独立网络活动」，不能测量手机电池。见[论文参数、校准方法与新对照实验](CALIBRATION.md)和[早期合成负载结果](RESULTS.md)。
 
 ## 在 Debian 13 amd64 上运行
 
@@ -15,9 +15,11 @@ mkdir -p target/power
   dpkg-deb -x linux-image-*.deb kernel
 )
 cargo build --locked --release -p tunnel-server -p tunnel-cli
-tests/power/qemu.sh push > target/power/push.json
-tests/power/qemu.sh push --direct > target/power/direct.json
+tests/power/qemu.sh gcm > target/power/push.json
+tests/power/qemu.sh gcm --direct > target/power/direct.json
 tests/power/report.py target/power/{direct,push}.json
+tests/power/qemu.sh gcm --link sa-edge > target/power/sa.json
+tests/power/report.py target/power/sa.json
 ```
 
 每次启动一个无网卡、无硬盘的 x86_64 虚拟机，使用 TCG，不需要 KVM 或手机。`qemu.sh` 将 Python 标准库、程序、网络工具、内核模块和测试代码打包为临时 initramfs。客户机通过串口输出，宿主机标准输出只有一条 JSON；断言失败、超时、丢失抓包或没有结果时返回非零。`KERNEL_DIR` 指向解包目录，`BIN_DIR` 指向含两个可执行文件的目录，`TIMEOUT` 是宿主机秒数（默认 240）。长实验要给启动、登录和 TCG 调度留余量。不同版本内核请使用不同的空目录。
@@ -38,6 +40,7 @@ tests/power/report.py target/power/{direct,push}.json
 |---|---|
 | `idle` | 只保持推送连接，不发应用数据 |
 | `push` | 目标主动下发 4 字节序号，多连接轮转，应用只读不回传 |
+| `gcm` | 单连接下行，复用 GCM 对照实验的消息长度和周期，不运行 GCM 服务 |
 | `chat` | 客户端在推送连接上发序号并校验回显 |
 | `browse` | 亮屏，新建普通 TCP 连接，短请求后关闭 |
 | `media` | 熄屏，新建连接下载 64 KiB 分段并验证长度 |
@@ -45,9 +48,10 @@ tests/power/report.py target/power/{direct,push}.json
 
 除 `browse` 外模拟熄屏。所有场景都保留 `--connections` 条到 5228 端口的连接（默认 1）。这是合成网络行为，不运行 Android、iOS、真实推送服务或媒体解码器。
 
-- `--duration 39 --period 8`：客户机真实秒数，第一个事件在第 8 秒，窗口右端点不发送；TCP 定时器不加速。
-- `--ping 12`：服务端保活间隔（秒），中间盒静默上限比它长 8 秒；部署模板初始值是 40 秒。
-- `--rtt 40 --loss 0`：两端出口各加一半往返延迟（毫秒），各自独立随机丢包（百分数）。丢包实验需重复，不能假设两次丢包顺序相同。
+- `gcm` 默认 `--size 512 --period 60 --duration 135`。长度可选 1、512、1024 字节，周期可选 60、480、720 秒，未指定时长时取两个周期加 15 秒。长周期需设置 `TIMEOUT`，例如 `TIMEOUT=1800 tests/power/qemu.sh gcm --period 720`。
+- 其他负载默认 `--duration 39 --period 8`。都是客户机真实秒数，第一个事件在一个周期后，窗口右端点不发送；TCP 定时器不加速。
+- `--ping 40`：服务端保活间隔（秒），取部署模板初始值。中间盒静默上限比它长 8 秒，这是可控实验假设，不是运营商测量。
+- `--link lte-becker`（默认）或 `--link sa-edge`：分别模拟非对称 LTE、低延迟 5G SA。也可用 `--rtt 40` 代替，两端出口各加一半指定延迟（毫秒）。`--loss 0` 为每方向独立随机丢包百分数；非零时跳过整形后的探测。随机抖动和丢包实验需重复。
 
 ## 读报告
 
@@ -57,4 +61,6 @@ tests/power/report.py target/power/{direct,push}.json
 tests/power/report.py --tail 10 --mw 400 --mj 100 target/power/{direct,push}.json
 ```
 
-假设采样起点为空闲，每帧开启一个 `--tail` 秒的窗口，截到采样终点，重叠窗口合并。`bursts` 是独立激活次数，`tail_s` 是窗口并集长度。估算高于空闲的能量为 `(tail_s × mW + bursts × mJ) / 3600` mWh。默认 2 秒、400 mW、100 mJ 都是假设；改变它们无需再启动 QEMU。模型没有基带状态反馈、传输速率功耗、屏幕或电池曲线。优先比较帧时间线和业务交付，再看不同尾长下的结论是否一致。
+`report.py` 自动为 LTE 和 SA 链路选择 `lte-huang`、`nr-ding`，也可用 `--radio` 指定任一模型。两者是独立论文的参考值，不是链路实验中同一台设备的功耗。`--rtt` 自定义链路和旧轨迹默认用 `synthetic`。传入 `--tail`、`--mw` 或 `--mj` 也会选择合成模型（未指定的值取 2 秒、400 mW、100 mJ）；不能和论文模型混用。
+
+每帧刷新尾部，截到采样终点，重叠窗口不重复计时。`prior_s` 为开窗前最后一帧相对时间，继承剩余尾部，不重算激活；没有该字段的旧轨迹假设开窗时空闲。`bursts` 是窗口内新激活次数，`tail_s` 是尾部时间并集。合成模型的增量为 `(tail_s × mW + bursts × mJ) / 3600` mWh。所有模型均不包含数据传输本身、基带状态对时延的反馈、屏幕或电池曲线，不适合估算大流量场景的总能耗。
