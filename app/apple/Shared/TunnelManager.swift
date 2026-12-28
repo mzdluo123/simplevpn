@@ -11,10 +11,18 @@ import Tunnel
 /// that there is one.
 private struct Server: Codable {
   var id: String
-  var name: String
+  /// Nil until the user chooses one.
+  var name: String?
   /// The core's JSON form.
   var bootstrap: String
   var username: String?
+
+  /// Of the first endpoint.
+  var address: String {
+    let json = try? JSONSerialization.jsonObject(with: Data(bootstrap.utf8)) as? [String: Any]
+    let endpoints = json?["endpoints"] as? [[String: Any]]
+    return endpoints?.first?["address"] as? String ?? ""
+  }
 }
 
 private struct Servers: Codable {
@@ -86,8 +94,7 @@ final class TunnelManager {
     guard let bootstrap = defaults.string(forKey: Key.singleBootstrap) else { return Servers() }
     try await loadManager()
     let server = Server(
-      id: TunnelID.singleServer, name: Self.defaultName(bootstrap), bootstrap: bootstrap,
-      username: manager?.protocolConfiguration?.username)
+      id: TunnelID.singleServer, bootstrap: bootstrap, username: manager?.protocolConfiguration?.username)
     let servers = Servers(selected: server.id, all: [server])
     try store(servers)
     defaults.removeObject(forKey: Key.singleBootstrap)
@@ -105,16 +112,12 @@ final class TunnelManager {
     try store(servers)
   }
 
-  private static func defaultName(_ bootstrap: String) -> String {
-    let json = try? JSONSerialization.jsonObject(with: Data(bootstrap.utf8)) as? [String: Any]
-    let endpoints = json?["endpoints"] as? [[String: Any]]
-    return endpoints?.first?["host"] as? String ?? ""
-  }
-
   func serverList() async throws -> ServerList {
     let servers = try await servers()
     return ServerList(
-      servers: servers.all.map { SavedServer(id: $0.id, name: $0.name, username: $0.username) },
+      servers: servers.all.map {
+        SavedServer(id: $0.id, name: $0.name, address: $0.address, username: $0.username)
+      },
       selected: servers.selected)
   }
 
@@ -127,14 +130,14 @@ final class TunnelManager {
       // The keychain outlives the app, but after a new installation nothing refers to the old keys.
       if servers.all.isEmpty { try? ProfileStore.deleteAll() }
     #endif
-    let server = Server(id: UUID().uuidString, name: Self.defaultName(bootstrap), bootstrap: bootstrap)
+    let server = Server(id: UUID().uuidString, bootstrap: bootstrap)
     servers.all.append(server)
     if servers.selected == nil { servers.selected = server.id }
     try store(servers)
     return server.id
   }
 
-  func renameServer(_ id: String, name: String) async throws {
+  func renameServer(_ id: String, name: String?) async throws {
     try await change(id) { $0.name = name }
   }
 

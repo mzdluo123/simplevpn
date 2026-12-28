@@ -82,7 +82,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(server == null ? '退出登录？' : '退出“${server.name}”？'),
+        title: Text(server == null ? '退出登录？' : '退出“${server.title}”？'),
         content: const Text('此设备在这个服务器上的密钥和配置会被删除，再次使用需要输入密码。'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),

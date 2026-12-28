@@ -30,7 +30,7 @@ class ServiceTunnelHost : public simplevpn::TunnelHost {
                  std::function<void(simplevpn::ErrorOr<std::string> reply)>
                      result) override;
   void RenameServer(
-      const std::string& id, const std::string& name,
+      const std::string& id, const std::string* name,
       std::function<void(std::optional<simplevpn::FlutterError> reply)> result)
       override;
   void SelectServer(

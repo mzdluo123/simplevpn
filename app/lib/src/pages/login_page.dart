@@ -7,7 +7,6 @@ import 'package:flutter/services.dart';
 import '../copy_logs.dart';
 import '../errors.dart';
 import '../tunnel_controller.dart';
-import 'bootstrap_page.dart';
 import 'servers_page.dart';
 
 class LoginPage extends StatefulWidget {
@@ -102,15 +101,8 @@ class _LoginPageState extends State<LoginPage> {
       : MaterialLocalizations.of(context).formatShortDate(DateTime.fromMillisecondsSinceEpoch(seconds * 1000));
 
   Future<void> _openBootstrap() async {
-    final server = await Navigator.push<String>(
-      context,
-      MaterialPageRoute(builder: (_) => BootstrapPage(host: widget.controller.host)),
-    );
-    if (server == null) return;
-    await widget.controller.refresh();
-    if (!mounted) return;
-    setState(() => _error = null);
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('引导配置已导入。')));
+    final imported = await importServer(context, widget.controller);
+    if (imported != null && mounted) setState(() => _error = null);
   }
 
   Future<void> _openServers() async {
@@ -130,7 +122,7 @@ class _LoginPageState extends State<LoginPage> {
     final serverTile = switch (widget.controller.selectedServer) {
       final server? => ListTile(
         leading: const Icon(Icons.dns_outlined),
-        title: Text(server.name),
+        title: Text(server.title),
         subtitle: const Text('切换或添加服务器'),
         trailing: const Icon(Icons.chevron_right),
         enabled: !_busy,

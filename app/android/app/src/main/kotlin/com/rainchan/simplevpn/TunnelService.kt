@@ -254,8 +254,14 @@ class TunnelService : VpnService() {
             override fun servers(): String {
                 val servers = store.servers
                 val all = JSONArray()
-                for ((id, name) in servers.all) {
-                    all.put(JSONObject().put("id", id).put("name", name).putOpt("username", username(id)))
+                for (server in servers.all) {
+                    all.put(
+                        JSONObject()
+                            .put("id", server.id)
+                            .putOpt("name", server.name)
+                            .put("address", server.address)
+                            .putOpt("username", username(server.id))
+                    )
                 }
                 return JSONObject().putOpt("selected", servers.selected).put("servers", all).toString()
             }
@@ -266,7 +272,7 @@ class TunnelService : VpnService() {
                 return id
             }
 
-            override fun renameServer(id: String, name: String) {
+            override fun renameServer(id: String, name: String?) {
                 store.renameServer(id, name)
                 publish(currentStatus())
             }

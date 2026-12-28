@@ -107,7 +107,7 @@ class _HomePageState extends State<HomePage> with RouteAware {
                 const SizedBox(height: 8),
                 ActionChip(
                   avatar: const Icon(Icons.dns_outlined),
-                  label: Text(server.name),
+                  label: Text(server.title),
                   tooltip: '切换服务器',
                   onPressed: _busy ? null : () => _open(ServersPage(controller: _controller)),
                 ),

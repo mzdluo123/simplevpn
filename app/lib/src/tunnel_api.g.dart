@@ -212,13 +212,18 @@ class TunnelSettings {
 class SavedServer {
   SavedServer({
     required this.id,
-    required this.name,
+    this.name,
+    required this.address,
     this.username,
   });
 
   String id;
 
-  String name;
+  /// Null until the user chooses one; the interface then shows the address.
+  String? name;
+
+  /// Address of the first endpoint: an IP address or a domain name.
+  String address;
 
   /// Null while this device is not signed in there.
   String? username;
@@ -227,6 +232,7 @@ class SavedServer {
     return <Object?>[
       id,
       name,
+      address,
       username,
     ];
   }
@@ -238,8 +244,9 @@ class SavedServer {
     result as List<Object?>;
     return SavedServer(
       id: result[0]! as String,
-      name: result[1]! as String,
-      username: result[2] as String?,
+      name: result[1] as String?,
+      address: result[2]! as String,
+      username: result[3] as String?,
     );
   }
 
@@ -434,7 +441,7 @@ class TunnelHost {
     }
   }
 
-  Future<void> renameServer(String id, String name) async {
+  Future<void> renameServer(String id, String? name) async {
     final String pigeonVar_channelName = 'dev.flutter.pigeon.simplevpn.TunnelHost.renameServer$pigeonVar_messageChannelSuffix';
     final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,

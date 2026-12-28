@@ -46,7 +46,11 @@ TunnelStatus ParseStatus(const json& status) {
 ServerList ParseServers(const json& list) {
   EncodableList servers;
   for (const json& server : list.at("servers")) {
-    SavedServer parsed(server.value("id", ""), server.value("name", ""));
+    SavedServer parsed(server.value("id", ""), server.value("address", ""));
+    if (const auto name = server.find("name");
+        name != server.end() && name->is_string()) {
+      parsed.set_name(name->get<std::string>());
+    }
     if (const auto username = server.find("username");
         username != server.end() && username->is_string()) {
       parsed.set_username(username->get<std::string>());
@@ -128,10 +132,13 @@ void ServiceTunnelHost::AddServer(
 }
 
 void ServiceTunnelHost::RenameServer(
-    const std::string& id, const std::string& name,
+    const std::string& id, const std::string* name,
     std::function<void(std::optional<FlutterError> reply)> result) {
-  client_.Call("renameServer", {{"id", id}, {"name", name}},
-               Finish(std::move(result)));
+  json params = {{"id", id}, {"name", nullptr}};
+  if (name) {
+    params["name"] = *name;
+  }
+  client_.Call("renameServer", std::move(params), Finish(std::move(result)));
 }
 
 void ServiceTunnelHost::SelectServer(

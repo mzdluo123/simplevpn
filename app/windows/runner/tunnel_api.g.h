@@ -180,19 +180,26 @@ class SavedServer {
   // Constructs an object setting all non-nullable fields.
   explicit SavedServer(
     const std::string& id,
-    const std::string& name);
+    const std::string& address);
 
   // Constructs an object setting all fields.
   explicit SavedServer(
     const std::string& id,
-    const std::string& name,
+    const std::string* name,
+    const std::string& address,
     const std::string* username);
 
   const std::string& id() const;
   void set_id(std::string_view value_arg);
 
-  const std::string& name() const;
+  // Null until the user chooses one; the interface then shows the address.
+  const std::string* name() const;
+  void set_name(const std::string_view* value_arg);
   void set_name(std::string_view value_arg);
+
+  // Address of the first endpoint: an IP address or a domain name.
+  const std::string& address() const;
+  void set_address(std::string_view value_arg);
 
   // Null while this device is not signed in there.
   const std::string* username() const;
@@ -206,7 +213,8 @@ class SavedServer {
   friend class TunnelEvents;
   friend class PigeonInternalCodecSerializer;
   std::string id_;
-  std::string name_;
+  std::optional<std::string> name_;
+  std::string address_;
   std::optional<std::string> username_;
 };
 
@@ -275,7 +283,7 @@ class TunnelHost {
     std::function<void(ErrorOr<std::string> reply)> result) = 0;
   virtual void RenameServer(
     const std::string& id,
-    const std::string& name,
+    const std::string* name,
     std::function<void(std::optional<FlutterError> reply)> result) = 0;
   // Moves a running tunnel to the server, or stops it if this device is not signed in there.
   virtual void SelectServer(

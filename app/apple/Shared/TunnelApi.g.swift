@@ -250,7 +250,10 @@ struct TunnelSettings: Hashable {
 /// Generated class from Pigeon that represents data sent in messages.
 struct SavedServer: Hashable {
   var id: String
-  var name: String
+  /// Null until the user chooses one; the interface then shows the address.
+  var name: String? = nil
+  /// Address of the first endpoint: an IP address or a domain name.
+  var address: String
   /// Null while this device is not signed in there.
   var username: String? = nil
 
@@ -258,12 +261,14 @@ struct SavedServer: Hashable {
   // swift-format-ignore: AlwaysUseLowerCamelCase
   static func fromList(_ pigeonVar_list: [Any?]) -> SavedServer? {
     let id = pigeonVar_list[0] as! String
-    let name = pigeonVar_list[1] as! String
-    let username: String? = nilOrValue(pigeonVar_list[2])
+    let name: String? = nilOrValue(pigeonVar_list[1])
+    let address = pigeonVar_list[2] as! String
+    let username: String? = nilOrValue(pigeonVar_list[3])
 
     return SavedServer(
       id: id,
       name: name,
+      address: address,
       username: username
     )
   }
@@ -271,6 +276,7 @@ struct SavedServer: Hashable {
     return [
       id,
       name,
+      address,
       username,
     ]
   }
@@ -386,7 +392,7 @@ protocol TunnelHost {
   /// Saves the server of a bootstrap link or its JSON form and returns its ID, which is an old one
   /// if the same configuration is already saved. Only the first server is selected as well.
   func addServer(uri: String, completion: @escaping (Result<String, Error>) -> Void)
-  func renameServer(id: String, name: String, completion: @escaping (Result<Void, Error>) -> Void)
+  func renameServer(id: String, name: String?, completion: @escaping (Result<Void, Error>) -> Void)
   /// Moves a running tunnel to the server, or stops it if this device is not signed in there.
   func selectServer(id: String, completion: @escaping (Result<Void, Error>) -> Void)
   /// Signs out there, if necessary, and forgets the server. Only the tunnel to this server stops.
@@ -452,7 +458,7 @@ class TunnelHostSetup {
       renameServerChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
         let idArg = args[0] as! String
-        let nameArg = args[1] as! String
+        let nameArg: String? = nilOrValue(args[1])
         api.renameServer(id: idArg, name: nameArg) { result in
           switch result {
           case .success:

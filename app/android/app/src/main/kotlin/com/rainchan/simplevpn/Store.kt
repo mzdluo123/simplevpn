@@ -17,8 +17,18 @@ import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** [bootstrap] is the core's JSON form. */
-data class Server(val id: String, val name: String, val bootstrap: String)
+/** [name] is null until the user chooses one. [bootstrap] is the core's JSON form. */
+data class Server(val id: String, val name: String?, val bootstrap: String) {
+    val address: String
+        get() = endpoint.getString("address")
+
+    /** Only an HTTP header, which need not lead to the server. */
+    val host: String
+        get() = endpoint.getString("host")
+
+    private val endpoint
+        get() = JSONObject(bootstrap).getJSONArray("endpoints").getJSONObject(0)
+}
 
 /** [selected] is the ID of the server that the tunnel uses, and null only while there is none. */
 data class Servers(val selected: String?, val all: List<Server>) {
@@ -36,11 +46,16 @@ class Store(context: Context) {
         get() {
             val saved = JSONObject(String(read(serversFile) ?: return adoptSingleServer()))
             val all = saved.getJSONArray("servers")
+            // The first version of the file named every server after its host.
+            val hasDefaultNames = !saved.has("version")
             return Servers(
                 if (saved.isNull("selected")) null else saved.getString("selected"),
                 List(all.length()) { index ->
                     val server = all.getJSONObject(index)
-                    Server(server.getString("id"), server.getString("name"), server.getString("bootstrap"))
+                    val name = if (server.isNull("name")) null else server.getString("name")
+                    Server(server.getString("id"), name, server.getString("bootstrap")).let {
+                        if (hasDefaultNames && it.name == it.host) it.copy(name = null) else it
+                    }
                 },
             )
         }
@@ -50,13 +65,13 @@ class Store(context: Context) {
     fun addServer(bootstrap: String): String {
         val servers = servers
         servers.all.find { it.bootstrap == bootstrap }?.let { return it.id }
-        val server = Server(UUID.randomUUID().toString(), defaultName(bootstrap), bootstrap)
+        val server = Server(UUID.randomUUID().toString(), null, bootstrap)
         save(Servers(servers.selected ?: server.id, servers.all + server))
         return server.id
     }
 
     @Synchronized
-    fun renameServer(id: String, name: String) {
+    fun renameServer(id: String, name: String?) {
         val servers = servers
         val server = servers.find(id)
         save(servers.copy(all = servers.all.map { if (it == server) it.copy(name = name) else it }))
@@ -80,23 +95,21 @@ class Store(context: Context) {
     private fun save(servers: Servers) {
         val all = JSONArray()
         for ((id, name, bootstrap) in servers.all) {
-            all.put(JSONObject().put("id", id).put("name", name).put("bootstrap", bootstrap))
+            all.put(JSONObject().put("id", id).putOpt("name", name).put("bootstrap", bootstrap))
         }
-        write(serversFile, JSONObject().putOpt("selected", servers.selected).put("servers", all).toString().toByteArray())
+        val file = JSONObject().put("version", 2).putOpt("selected", servers.selected).put("servers", all)
+        write(serversFile, file.toString().toByteArray())
     }
 
     /** Versions that knew only one server kept its profile where the ID "profile" leads. */
     private fun adoptSingleServer(): Servers {
         val file = AtomicFile(File(directory, "bootstrap.json"))
         val bootstrap = String(read(file) ?: return Servers(null, emptyList()))
-        val servers = Servers("profile", listOf(Server("profile", defaultName(bootstrap), bootstrap)))
+        val servers = Servers("profile", listOf(Server("profile", null, bootstrap)))
         save(servers)
         file.delete()
         return servers
     }
-
-    private fun defaultName(bootstrap: String) =
-        JSONObject(bootstrap).getJSONArray("endpoints").getJSONObject(0).getString("host")
 
     /**
      * What a sign-in to the server [id] left behind; null if there is none. Contains the device's

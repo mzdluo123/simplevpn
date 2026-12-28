@@ -80,7 +80,7 @@ struct AddParams {
 #[derive(Deserialize)]
 struct RenameParams {
     id: String,
-    name: String,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,7 +205,10 @@ impl Host {
     fn servers(&self) -> Value {
         let state = self.state();
         let servers = state.servers.all.iter();
-        let servers = servers.map(|s| json!({ "id": s.id, "name": s.name, "username": state.usernames.get(&s.id) }));
+        let servers = servers.map(|server| {
+            let username = state.usernames.get(&server.id);
+            json!({ "id": server.id, "name": server.name, "address": server.address(), "username": username })
+        });
         json!({ "selected": state.servers.selected, "servers": servers.collect::<Vec<_>>() })
     }
 

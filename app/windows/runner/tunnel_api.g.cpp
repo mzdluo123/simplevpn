@@ -231,16 +231,18 @@ TunnelSettings TunnelSettings::FromEncodableList(const EncodableList& list) {
 
 SavedServer::SavedServer(
   const std::string& id,
-  const std::string& name)
+  const std::string& address)
  : id_(id),
-    name_(name) {}
+    address_(address) {}
 
 SavedServer::SavedServer(
   const std::string& id,
-  const std::string& name,
+  const std::string* name,
+  const std::string& address,
   const std::string* username)
  : id_(id),
-    name_(name),
+    name_(name ? std::optional<std::string>(*name) : std::nullopt),
+    address_(address),
     username_(username ? std::optional<std::string>(*username) : std::nullopt) {}
 
 const std::string& SavedServer::id() const {
@@ -252,12 +254,25 @@ void SavedServer::set_id(std::string_view value_arg) {
 }
 
 
-const std::string& SavedServer::name() const {
-  return name_;
+const std::string* SavedServer::name() const {
+  return name_ ? &(*name_) : nullptr;
+}
+
+void SavedServer::set_name(const std::string_view* value_arg) {
+  name_ = value_arg ? std::optional<std::string>(*value_arg) : std::nullopt;
 }
 
 void SavedServer::set_name(std::string_view value_arg) {
   name_ = value_arg;
+}
+
+
+const std::string& SavedServer::address() const {
+  return address_;
+}
+
+void SavedServer::set_address(std::string_view value_arg) {
+  address_ = value_arg;
 }
 
 
@@ -276,9 +291,10 @@ void SavedServer::set_username(std::string_view value_arg) {
 
 EncodableList SavedServer::ToEncodableList() const {
   EncodableList list;
-  list.reserve(3);
+  list.reserve(4);
   list.push_back(EncodableValue(id_));
-  list.push_back(EncodableValue(name_));
+  list.push_back(name_ ? EncodableValue(*name_) : EncodableValue());
+  list.push_back(EncodableValue(address_));
   list.push_back(username_ ? EncodableValue(*username_) : EncodableValue());
   return list;
 }
@@ -286,8 +302,12 @@ EncodableList SavedServer::ToEncodableList() const {
 SavedServer SavedServer::FromEncodableList(const EncodableList& list) {
   SavedServer decoded(
     std::get<std::string>(list[0]),
-    std::get<std::string>(list[1]));
-  auto& encodable_username = list[2];
+    std::get<std::string>(list[2]));
+  auto& encodable_name = list[1];
+  if (!encodable_name.IsNull()) {
+    decoded.set_name(std::get<std::string>(encodable_name));
+  }
+  auto& encodable_username = list[3];
   if (!encodable_username.IsNull()) {
     decoded.set_username(std::get<std::string>(encodable_username));
   }
@@ -496,11 +516,7 @@ void TunnelHost::SetUp(
           }
           const auto& id_arg = std::get<std::string>(encodable_id_arg);
           const auto& encodable_name_arg = args.at(1);
-          if (encodable_name_arg.IsNull()) {
-            reply(WrapError("name_arg unexpectedly null."));
-            return;
-          }
-          const auto& name_arg = std::get<std::string>(encodable_name_arg);
+          const auto* name_arg = std::get_if<std::string>(&encodable_name_arg);
           api->RenameServer(id_arg, name_arg, [reply](std::optional<FlutterError>&& output) {
             if (output.has_value()) {
               reply(WrapError(output.value()));

@@ -197,14 +197,19 @@ mod tests {
             serde_json::from_str(&line).unwrap()
         }
 
-        async fn call(&mut self, method: &str, params: Value) -> Value {
-            self.send(json!({ "id": 7, "method": method, "params": params })).await;
+        /// Skips events, which may arrive at any time.
+        async fn answer(&mut self) -> Value {
             loop {
                 let answer = self.receive().await;
-                if answer["id"] == 7 {
+                if !answer["id"].is_null() {
                     return answer;
                 }
             }
+        }
+
+        async fn call(&mut self, method: &str, params: Value) -> Value {
+            self.send(json!({ "id": 7, "method": method, "params": params })).await;
+            self.answer().await
         }
     }
 
@@ -255,7 +260,7 @@ mod tests {
         assert_eq!(bad["error"]["code"], "bad_bootstrap");
         let uri = profile(80).bootstrap.to_uri();
         let id = client.call("addServer", json!({ "uri": uri })).await["result"].clone();
-        let server = json!({ "id": id, "name": "a.example", "username": null });
+        let server = json!({ "id": id, "name": null, "address": "127.0.0.1", "username": null });
         let servers = client.call("servers", Value::Null).await["result"].clone();
         assert_eq!(servers, json!({ "selected": id, "servers": [server] }));
     }
@@ -275,6 +280,8 @@ mod tests {
         assert_eq!(again["result"], "s1");
         let new = client.call("addServer", json!({ "uri": profile(82).bootstrap.to_uri() })).await["result"].clone();
         client.call("renameServer", json!({ "id": new, "name": "home" })).await;
+        client.call("renameServer", json!({ "id": "s1", "name": "office" })).await;
+        client.call("renameServer", json!({ "id": "s1", "name": null })).await;
 
         assert_eq!(client.call("selectServer", json!({ "id": "s1" })).await["result"], Value::Null);
         assert_eq!(client.call("status", Value::Null).await["result"]["username"], "bob");
@@ -284,8 +291,8 @@ mod tests {
 
         // Removing one that is not selected leaves the selection alone.
         client.call("removeServer", json!({ "id": "s0" })).await;
-        let bob = json!({ "id": "s1", "name": "a.example", "username": "bob" });
-        let home = json!({ "id": new, "name": "home", "username": null });
+        let bob = json!({ "id": "s1", "name": null, "address": "127.0.0.1", "username": "bob" });
+        let home = json!({ "id": new, "name": "home", "address": "127.0.0.1", "username": null });
         let servers = client.call("servers", Value::Null).await["result"].clone();
         assert_eq!(servers, json!({ "selected": new, "servers": [bob, home] }));
         client.call("removeServer", json!({ "id": new })).await;
@@ -365,11 +372,11 @@ mod tests {
         client.send(json!({ "id": 1, "method": "login", "params": login })).await;
         client.send(json!({ "id": 2, "method": "stop" })).await;
         client.send(json!({ "id": 3, "method": "status" })).await;
-        let mut done = [client.receive().await["id"].as_u64(), client.receive().await["id"].as_u64()];
+        let mut done = [client.answer().await["id"].as_u64(), client.answer().await["id"].as_u64()];
         done.sort();
         assert_eq!(done, [Some(2), Some(3)]);
         drop(slow);
-        let login = client.receive().await;
+        let login = client.answer().await;
         assert_eq!(login["id"], 1);
         assert!(["unreachable", "no_network"].contains(&login["error"]["code"].as_str().unwrap()), "{login}");
     }

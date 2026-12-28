@@ -29,13 +29,13 @@ class FakeHost extends TunnelHost {
   @override
   Future<String> addServer(String uri) async {
     if (!uri.startsWith('simplevpn://')) throw PlatformException(code: 'bad_bootstrap');
-    if (!saved.any((server) => server.id == uri)) saved.add(SavedServer(id: uri, name: 'new.example.com'));
+    if (!saved.any((server) => server.id == uri)) saved.add(SavedServer(id: uri, address: '203.0.113.9'));
     selected ??= uri;
     return uri;
   }
 
   @override
-  Future<void> renameServer(String id, String name) async =>
+  Future<void> renameServer(String id, String? name) async =>
       saved.singleWhere((server) => server.id == id).name = name;
 
   @override
@@ -67,7 +67,7 @@ Future<(FakeHost, TunnelController)> start(
   TunnelState state = TunnelState.signedOut,
   List<SavedServer>? servers,
 }) async {
-  final saved = servers ?? [SavedServer(id: 'a', name: 'Office', username: 'alice')];
+  final saved = servers ?? [SavedServer(id: 'a', name: 'Office', address: '203.0.113.1', username: 'alice')];
   final host = FakeHost()
     ..state = state
     ..saved = saved
@@ -112,6 +112,9 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, '导入'));
     await tester.pumpAndSettle();
     expect(host.selected, 'simplevpn://bootstrap?d=ab--cd_');
+    await tester.tap(find.text('跳过'));
+    await tester.pumpAndSettle();
+    expect(find.text('203.0.113.9'), findsOneWidget);
     expect(find.widgetWithText(FilledButton, '登录'), findsOneWidget);
     expect(find.text('导入引导配置').hitTestable(), findsNothing);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
@@ -132,8 +135,8 @@ void main() {
   });
 
   List<SavedServer> two({String? second = 'bob'}) => [
-    SavedServer(id: 'a', name: 'Office', username: 'alice'),
-    SavedServer(id: 'b', name: 'Home', username: second),
+    SavedServer(id: 'a', name: 'Office', address: '203.0.113.1', username: 'alice'),
+    SavedServer(id: 'b', name: 'Home', address: '203.0.113.2', username: second),
   ];
 
   testWidgets('a connected user can switch to another server', (tester) async {
@@ -186,15 +189,35 @@ void main() {
     expect(find.text('School'), findsOneWidget);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
+  testWidgets('a name can be changed, and removed to show the address', (tester) async {
+    final (host, _) = await start(tester, state: TunnelState.connected, servers: two());
+    await tester.tap(find.text('Office'));
+    await tester.pumpAndSettle();
+    expect(find.text('203.0.113.2 · bob'), findsOneWidget);
+
+    Future<void> rename(String name) async {
+      await tester.tap(find.byTooltip('编辑名称').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), name);
+      await tester.tap(find.widgetWithText(FilledButton, '保存'));
+      await tester.pumpAndSettle();
+    }
+
+    await rename('Cabin');
+    expect(find.text('Cabin'), findsOneWidget);
+    await rename(' ');
+    expect(host.saved.last.name, isNull);
+    expect(find.text('203.0.113.2'), findsOneWidget);
+    expect(find.text('bob'), findsOneWidget);
+  });
+
   testWidgets('a server is removed only after a confirmation', (tester) async {
     final (host, _) = await start(tester, state: TunnelState.connected, servers: two());
     await tester.tap(find.text('Office'));
     await tester.pumpAndSettle();
 
     Future<void> remove(String answer) async {
-      await tester.tap(find.byWidgetPredicate((widget) => widget is PopupMenuButton).last);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('删除'));
+      await tester.tap(find.byTooltip('删除').last);
       await tester.pumpAndSettle();
       expect(find.textContaining('VPN 会断开'), findsNothing);
       await tester.tap(find.text(answer).last);

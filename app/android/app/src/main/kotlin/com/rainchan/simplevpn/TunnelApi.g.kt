@@ -207,7 +207,10 @@ data class TunnelSettings (
 /** Generated class from Pigeon that represents data sent in messages. */
 data class SavedServer (
   val id: String,
-  val name: String,
+  /** Null until the user chooses one; the interface then shows the address. */
+  val name: String? = null,
+  /** Address of the first endpoint: an IP address or a domain name. */
+  val address: String,
   /** Null while this device is not signed in there. */
   val username: String? = null
 )
@@ -215,15 +218,17 @@ data class SavedServer (
   companion object {
     fun fromList(pigeonVar_list: List<Any?>): SavedServer {
       val id = pigeonVar_list[0] as String
-      val name = pigeonVar_list[1] as String
-      val username = pigeonVar_list[2] as String?
-      return SavedServer(id, name, username)
+      val name = pigeonVar_list[1] as String?
+      val address = pigeonVar_list[2] as String
+      val username = pigeonVar_list[3] as String?
+      return SavedServer(id, name, address, username)
     }
   }
   fun toList(): List<Any?> {
     return listOf(
       id,
       name,
+      address,
       username,
     )
   }
@@ -351,7 +356,7 @@ interface TunnelHost {
    * if the same configuration is already saved. Only the first server is selected as well.
    */
   fun addServer(uri: String, callback: (Result<String>) -> Unit)
-  fun renameServer(id: String, name: String, callback: (Result<Unit>) -> Unit)
+  fun renameServer(id: String, name: String?, callback: (Result<Unit>) -> Unit)
   /** Moves a running tunnel to the server, or stops it if this device is not signed in there. */
   fun selectServer(id: String, callback: (Result<Unit>) -> Unit)
   /** Signs out there, if necessary, and forgets the server. Only the tunnel to this server stops. */
@@ -424,7 +429,7 @@ interface TunnelHost {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
             val idArg = args[0] as String
-            val nameArg = args[1] as String
+            val nameArg = args[1] as String?
             api.renameServer(idArg, nameArg) { result: Result<Unit> ->
               val error = result.exceptionOrNull()
               if (error != null) {

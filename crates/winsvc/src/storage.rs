@@ -52,15 +52,19 @@ impl Default for Settings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Server {
     pub id: String,
-    pub name: String,
+    /// `None` until the user chooses one.
+    pub name: Option<String>,
     pub bootstrap: Bootstrap,
 }
 
 impl Server {
     pub fn new(id: String, bootstrap: Bootstrap) -> Self {
+        Self { id, name: None, bootstrap }
+    }
+
+    pub fn address(&self) -> &str {
         // A bootstrap configuration has at least one endpoint.
-        let name = bootstrap.endpoints.first().map(|endpoint| endpoint.host.clone()).unwrap_or_default();
-        Self { id, name, bootstrap }
+        self.bootstrap.endpoints.first().map_or("", |endpoint| &endpoint.address)
     }
 }
 
@@ -365,7 +369,7 @@ pub mod tests {
 
         let servers = storage.servers().unwrap();
         let [server] = &servers.all[..] else { panic!("{servers:?}") };
-        assert_eq!((&servers.selected, server.name.as_str()), (&Some(server.id.clone()), "a.example"));
+        assert_eq!((&servers.selected, server.address()), (&Some(server.id.clone()), "127.0.0.1"));
         assert_eq!(server.bootstrap, profile(80).bootstrap);
         assert!(storage.profile(&server.id).unwrap().is_some());
         // The old file must not come back once the user removes the server.

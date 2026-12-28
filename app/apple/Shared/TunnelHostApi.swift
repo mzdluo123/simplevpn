@@ -64,7 +64,7 @@ final class TunnelHostApi: TunnelHost {
     run(completion) { try await $0.addServer(uri) }
   }
 
-  func renameServer(id: String, name: String, completion: @escaping (Result<Void, Error>) -> Void) {
+  func renameServer(id: String, name: String?, completion: @escaping (Result<Void, Error>) -> Void) {
     run(completion) { try await $0.renameServer(id, name: name) }
   }
 

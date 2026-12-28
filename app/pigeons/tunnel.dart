@@ -60,10 +60,15 @@ class TunnelSettings {
 }
 
 class SavedServer {
-  SavedServer({required this.id, required this.name, this.username});
+  SavedServer({required this.id, this.name, required this.address, this.username});
 
   String id;
-  String name;
+
+  /// Null until the user chooses one; the interface then shows the address.
+  String? name;
+
+  /// Address of the first endpoint: an IP address or a domain name.
+  String address;
 
   /// Null while this device is not signed in there.
   String? username;
@@ -91,7 +96,7 @@ abstract class TunnelHost {
   String addServer(String uri);
 
   @async
-  void renameServer(String id, String name);
+  void renameServer(String id, String? name);
 
   /// Moves a running tunnel to the server, or stops it if this device is not signed in there.
   @async

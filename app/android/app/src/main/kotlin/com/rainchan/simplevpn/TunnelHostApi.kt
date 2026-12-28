@@ -113,7 +113,12 @@ class TunnelHostApi(private val activity: Activity, private val messenger: Binar
         return ServerList(
             List(servers.length()) { index ->
                 val server = servers.getJSONObject(index)
-                SavedServer(server.getString("id"), server.getString("name"), server.text("username"))
+                SavedServer(
+                    server.getString("id"),
+                    server.text("name"),
+                    server.getString("address"),
+                    server.text("username"),
+                )
             },
             list.text("selected"),
         )
@@ -189,7 +194,7 @@ class TunnelHostApi(private val activity: Activity, private val messenger: Binar
     override fun addServer(uri: String, callback: (Result<String>) -> Unit) =
         call({ it.addServer(uri) ?: throw FlutterError("bad_bootstrap") }, callback)
 
-    override fun renameServer(id: String, name: String, callback: (Result<Unit>) -> Unit) =
+    override fun renameServer(id: String, name: String?, callback: (Result<Unit>) -> Unit) =
         call({ it.renameServer(id, name) }, callback)
 
     override fun selectServer(id: String, callback: (Result<Unit>) -> Unit) = call({ it.selectServer(id) }, callback)

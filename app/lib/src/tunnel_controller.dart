@@ -8,6 +8,10 @@ import 'tunnel_api.g.dart';
 /// Bootstrap link shipped with the installer; empty if users have to import one.
 const _bundledBootstrap = 'assets/bootstrap.txt';
 
+extension ServerTitle on SavedServer {
+  String get title => name ?? address;
+}
+
 /// Mirrors the state of the system layer, which stays the only source of truth: the user may
 /// stop the VPN in the system settings at any time.
 class TunnelController extends ChangeNotifier with WidgetsBindingObserver implements TunnelEvents {
