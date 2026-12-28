@@ -6,6 +6,7 @@ compile_error!("the server supports Linux only");
 
 pub mod access;
 pub mod auth;
+mod brutal;
 pub mod config;
 pub mod db;
 pub mod device;

@@ -28,7 +28,8 @@ use crate::{
     Result,
     access::AccessPolicy,
     auth::Authenticator,
-    config::{KeyPair, ServerConfig},
+    brutal,
+    config::{BrutalMbps, KeyPair, ServerConfig},
     device::Device,
     registry::{Registry, ReplayGuard},
     resumption::SessionStore,
@@ -57,6 +58,8 @@ pub struct Server {
     resumable: SessionStore,
     enrolling: Arc<Semaphore>,
     window: WindowConfig,
+    /// Empty if the kernel module cannot be used.
+    brutal: BrutalMbps,
     active: AtomicUsize,
     accepted: AtomicU64,
     refused: AtomicU64,
@@ -88,6 +91,7 @@ impl Server {
             resumable: SessionStore::default(),
             enrolling: Arc::new(Semaphore::new(MAX_ENROLLING)),
             window: WindowConfig { initial: WINDOW, max: WINDOW, budget: WindowBudget::new(TOTAL_WINDOWS) },
+            brutal: usable_brutal(config.brutal_mbps),
             active: AtomicUsize::new(0),
             accepted: AtomicU64::new(0),
             refused: AtomicU64::new(0),
@@ -217,6 +221,13 @@ impl Server {
         let (mode, keep, target) = (hello.mode, hello.keep, hello.target.take());
         let early = std::mem::take(&mut hello.early_data);
         let ping_seconds = device.ping_seconds(hello.network, self.config.ping_seconds);
+        if let Some(mbps) = self.brutal.get(hello.network)
+            && let Err(err) = brutal::enable(&stream, mbps, device.group())
+            // The administrator pinned the algorithm or the rate with a route or `brutalctl`.
+            && err.kind() != io::ErrorKind::PermissionDenied
+        {
+            self.count_failure(format!("Brutal {:?}", err.kind()));
+        }
         let welcome = Welcome { ping_seconds, config_version: self.registry.config_version() };
         let is_new_session = handshake.is_new_session();
         let Ok(answer) = handshake.respond(welcome) else { return };
@@ -239,8 +250,12 @@ impl Server {
             Mode::Enroll => Ok(()),
         };
         if let Err(err) = result {
-            *self.failures.lock().unwrap().entry(format!("{mode:?} {:?}", err.kind())).or_default() += 1;
+            self.count_failure(format!("{mode:?} {:?}", err.kind()));
         }
+    }
+
+    fn count_failure(&self, kind: String) {
+        *self.failures.lock().unwrap().entry(kind).or_default() += 1;
     }
 
     async fn report(self: Arc<Self>) {
@@ -294,6 +309,24 @@ impl Server {
                 }
             };
             let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    }
+}
+
+/// A kernel update can leave the server without the module. Devices must still get through then,
+/// so this is not fatal.
+fn usable_brutal(configured: BrutalMbps) -> BrutalMbps {
+    if configured.wifi.or(configured.cellular).is_none() {
+        return configured;
+    }
+    match brutal::check() {
+        Ok(version) => {
+            log::info!("tcp-brutal {version}");
+            configured
+        }
+        Err(err) => {
+            log::error!("brutal_mbps has no effect: {err}");
+            BrutalMbps::default()
         }
     }
 }

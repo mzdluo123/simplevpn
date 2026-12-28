@@ -779,6 +779,31 @@ def test_window_grows_on_long_paths(w):
         w.mbox.delay = 0
 
 
+def test_brutal_rate_is_shared_by_all_connections_of_a_device(w):
+    w.config.write_text(w.config.read_text() + "brutal_mbps = { wifi = 80 }\n")
+    w.server.terminate()
+    w.server.wait()
+    w.start_server()
+    log = (w.tmp / "server.log").read_text()
+
+    def total_speed(connections, size):
+        start = time.monotonic()
+        with ThreadPoolExecutor(connections) as pool:
+            list(pool.map(download_speed, [size // connections] * connections))
+        return size / (time.monotonic() - start)
+
+    if "tcp-brutal 2." not in log:
+        assert "brutal_mbps has no effect" in log, log
+        assert total_speed(4, 32 << 20) > 20e6, "the default algorithm must stay in use"
+        return print("    only the fallback was tested, tcp-brutal is not loaded")
+    one, four = total_speed(1, 32 << 20), total_speed(4, 32 << 20)
+    w.tell("network cellular")
+    time.sleep(0.5)
+    unlimited = total_speed(4, 32 << 20)
+    print(f"    1 connection {one / 1e6:.1f} MB/s, 4 connections {four / 1e6:.1f}, not configured {unlimited / 1e6:.0f}")
+    assert 8e6 < one < 11e6 and 8e6 < four < 11e6 and unlimited > 20e6
+
+
 def test_next_endpoint_is_used_when_the_first_fails(w):
     def endpoint(port, host):
         return {"address": "10.0.0.1", "port": port, "host": host, "path": "/tunnel", "server_public_key": w.key}

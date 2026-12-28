@@ -56,6 +56,11 @@ impl Device {
         Some(ConnectionPermit(self.clone()))
     }
 
+    /// Identifies the device towards tcp-brutal.
+    pub fn group(&self) -> u64 {
+        u64::from_str_radix(&self.id, 16).expect("device IDs are 16 hexadecimal digits")
+    }
+
     pub fn set_alive(&self, alive: HashMap<Network, u16>) {
         *self.alive.lock().unwrap() = alive;
     }

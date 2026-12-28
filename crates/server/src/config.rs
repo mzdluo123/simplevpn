@@ -12,7 +12,7 @@ use tunnel_proto::{
 };
 use zeroize::Zeroizing;
 
-use crate::{Result, access::Cidr};
+use crate::{Result, access::Cidr, brutal::MAX_MBPS};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -36,6 +36,24 @@ impl PingSeconds {
     }
 }
 
+/// Download rate per device for the tcp-brutal kernel module. Networks without a value use the
+/// congestion control of the system.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrutalMbps {
+    pub wifi: Option<u32>,
+    pub cellular: Option<u32>,
+}
+
+impl BrutalMbps {
+    pub fn get(&self, network: Network) -> Option<u32> {
+        match network {
+            Network::Cellular => self.cellular,
+            Network::Wifi | Network::Other => self.wifi,
+        }
+    }
+}
+
 /// `/etc/tunnel/server.toml`
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +70,8 @@ pub struct ServerConfig {
     /// Used until a device reported a measurement.
     #[serde(default)]
     pub ping_seconds: PingSeconds,
+    #[serde(default)]
+    pub brutal_mbps: BrutalMbps,
     #[serde(default = "default_resolver")]
     pub resolver: SocketAddr,
     #[serde(default)]
@@ -84,6 +104,10 @@ impl ServerConfig {
         let ping = config.ping_seconds;
         if ping.wifi < 5 || ping.cellular < 5 {
             return Err("ping_seconds must be at least 5".into());
+        }
+        let brutal = config.brutal_mbps;
+        if [brutal.wifi, brutal.cellular].into_iter().flatten().any(|mbps| !(1..=MAX_MBPS).contains(&mbps)) {
+            return Err(format!("brutal_mbps must be between 1 and {MAX_MBPS}").into());
         }
         config.allowed_ranges()?;
         Ok(config)

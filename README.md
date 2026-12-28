@@ -83,7 +83,7 @@ sudo tunnel-server bootstrap                # 输出引导链接和二维码，�
 
 | 文件 | 内容 |
 | --- | --- |
-| [`/etc/tunnel/server.toml`](deploy/server.toml) | 监听地址、密钥、解析器、默认保活间隔、允许访问的内网网段 |
+| [`/etc/tunnel/server.toml`](deploy/server.toml) | 监听地址、密钥、解析器、默认保活间隔、固定发送速率、允许访问的内网网段；修改后要重启服务 |
 | [`/etc/tunnel/client.json`](deploy/client.json) | 下发给客户端的配置，修改后要运行 `config publish` |
 
 `client.json` 的字段：
@@ -97,6 +97,28 @@ sudo tunnel-server bootstrap                # 输出引导链接和二维码，�
 | `window_kb` | 256 / 1024 | 接收窗口的初始值和上限；高延迟网络可以提高上限 |
 | `min_app_version` | `1.0.0` | 低于此版本时提示更新 |
 | `preconnect` | `3` | 亮屏时，每次查询域名预建一条 TCP 连接；这是未使用的连接数上限，最多 8，`0` 表示关闭 |
+
+### 固定速率发送（tcp-brutal）
+
+服务器默认用 BBR。线路丢包严重、又知道用户的实际带宽时，可以改用 [tcp-brutal](https://github.com/HyNetworks/tcp-brutal) 按固定速率发送。它是第三方内核模块，要求 Linux 5.10 以上，不能装在共享宿主机内核的容器里：
+
+```bash
+bash <(curl -fsSL https://tcp.hy2.sh/)      # 安装模块，并设置开机加载
+sudo vi /etc/tunnel/server.toml             # 设置 brutal_mbps
+sudo systemctl restart tunnel-server
+journalctl -u tunnel-server | grep brutal   # 应显示 tcp-brutal 2.x
+```
+
+```toml
+brutal_mbps = { wifi = 200, cellular = 50 }
+```
+
+- 单位是 Mbit/s，指每台设备的下载总速率，由它的所有连接共享。上传由客户端发送，不受影响。
+- `wifi` 也用于有线等其他网络。没写的网络继续用系统的拥塞控制；蜂窝带宽变化大，可以不写。
+- 所有设备使用同样的数值。应按最慢的用户填写，超过实际带宽只会增加丢包。
+- 中间盒如果会终结 TCP，速率只作用于服务器到中间盒这一段。
+- 只支持 v2，v1 无法让多条连接共享速率。模块没有加载或版本过低时，服务器会记录错误并继续用系统的拥塞控制；装好模块后要重启服务。
+- 用 `brutalctl` 设置的锁定规则优先于这里的速率。
 
 ### 更换服务器密钥
 
