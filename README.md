@@ -281,6 +281,8 @@ tests/e2e/run.py               # 并行运行，约 1 分钟，不需要 root；
 
 `tests/stack/run.sh` 用 Linux 内核的 TCP 检验 `vendor/ipstack`，包括吞吐、连接的各种结束方式、空闲唤醒和内存，约 30 秒，也不需要 root。
 
+[QEMU 功耗实验室](tests/power/README.md) 在无外网的 Linux 虚拟机中模拟熄屏推送、待机、聊天、短连接、分段下载和 UDP 请求。可用同一负载对比直连和不同版本的隧道，[回放抓包估算射频开销](tests/power/RESULTS.md)，不代表真机耗电。
+
 端到端测试在独立的网络命名空间里运行真实的客户端和服务器，中间是一个只放行 Upgrade 请求、会断开空闲连接的模拟中间盒。
 
 修改 `app/pigeons` 后要重新生成接口：

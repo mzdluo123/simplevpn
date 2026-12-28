@@ -129,9 +129,24 @@ impl Keepalive {
                 return;
             }
             // Traffic may have moved the tick while we slept.
-            let due = self.last_tick.load(Ordering::Relaxed) + self.interval_ms.load(Ordering::Relaxed);
-            if self.now() >= due {
-                self.tick(&group);
+            let last = self.last_tick.load(Ordering::Relaxed);
+            let interval = self.interval_ms.load(Ordering::Relaxed);
+            let now = self.now();
+            if now >= last + interval {
+                // Downlink notifications can refresh every push stream without any device data.
+                // Keep one group deadline, bounded by the least recently active stream. Don't
+                // move idle-close ticks or chase the immediate PONGs from the previous tick.
+                let oldest = group.slots.values().try_fold(now, |oldest, slot| {
+                    let active = slot.last_activity.load(Ordering::Relaxed);
+                    (slot.keep && active > last + JUST_ACTIVE_MS).then_some(oldest.min(active))
+                });
+                if let Some(oldest) = oldest
+                    && oldest + interval > now
+                {
+                    self.last_tick.store(oldest, Ordering::Relaxed);
+                } else {
+                    self.tick(&group);
+                }
             }
         }
     }
@@ -207,6 +222,26 @@ mod tests {
         let start = Instant::now();
         assert!(matches!(next(&push).await, Command::Ping));
         assert_eq!(start.elapsed(), INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notifications_defer_the_group_only_until_the_oldest_deadline() {
+        let keepalive = Keepalive::new();
+        let a = keepalive.join(true, INTERVAL);
+        let b = keepalive.join(true, INTERVAL);
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        a.touch();
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        b.touch();
+        assert!(matches!(tokio::join!(next(&a), next(&b)), (Command::Ping, Command::Ping)));
+        assert_eq!(start.elapsed().as_secs(), 52);
+
+        // More downlink on b cannot postpone a's next ping.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        b.touch();
+        assert!(matches!(next(&a).await, Command::Ping));
+        assert_eq!(start.elapsed().as_secs(), 92);
     }
 
     #[tokio::test(start_paused = true)]
