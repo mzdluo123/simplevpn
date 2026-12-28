@@ -514,6 +514,15 @@ def echo_works(timeout=5, port=7):
         assert sock.recv(10) == b"hi"
 
 
+def switch_network(w, kind):
+    """Returns after the client has dropped the connections of the old network."""
+    with connect(5228) as old:
+        old.sendall(b"a")
+        assert old.recv(1) == b"a"
+        w.tell(f"network {kind}")
+        expect_reset(lambda: old.recv(1))
+
+
 def is_resumed(request):
     """Whether the connection used the keys of an earlier handshake."""
     message = re.search(rb"X-Tunnel: (\S+)", request)[1]
@@ -967,7 +976,7 @@ def test_server_is_found_again_when_its_domain_moves(w):
 
     # The known address still works while the DNS server does not answer.
     names.address = None
-    w.tell("network cellular")
+    switch_network(w, "cellular")
     echo_works(timeout=10)
     assert len(names.queries) > len(lookup)
 
@@ -981,9 +990,9 @@ def test_connections_share_the_keys_of_one_handshake(w):
     before = len(w.mbox.requests)
     for _ in range(30):
         echo_works()
-    w.tell("network cellular")
+    switch_network(w, "cellular")
     echo_works()
-    w.tell("network wifi")
+    switch_network(w, "wifi")
     echo_works()
     kinds = [is_resumed(request) for request in w.mbox.requests[before:]]
     assert len(kinds) >= 32
@@ -1171,10 +1180,10 @@ def test_up_configures_and_restores_the_system(w):
     original = "nameserver 10.0.0.1\n"
     resolv_conf.write_text(original)
 
-    def rp_filter(value=None):
+    def rp_filter(value=None, interface="tombox"):
         # A process of its own, because /proc/sys/net shows the namespace of the main thread.
         action = "cat" if value is None else f"echo {value} >"
-        command = ["ip", "netns", "exec", "cli", "sh", "-c", f"{action} /proc/sys/net/ipv4/conf/tombox/rp_filter"]
+        command = ["ip", "netns", "exec", "cli", "sh", "-c", f"{action} /proc/sys/net/ipv4/conf/{interface}/rp_filter"]
         return sh(*command, capture_output=True, text=True).stdout.strip()
 
     def tunnel_exists():
@@ -1193,6 +1202,8 @@ def test_up_configures_and_restores_the_system(w):
                 time.sleep(0.2)
 
     rp_filter(1)
+    # The higher value counts, and some distributions start with 2 here.
+    rp_filter(0, "all")
     names.queries.clear()
     w.drain()
     w.start_client(command="up")

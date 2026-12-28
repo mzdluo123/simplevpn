@@ -39,7 +39,8 @@ const SLOW: u16 = 6;
 /// Reports how the application ended the connection.
 const OBSERVE: u16 = 7;
 
-/// Loses new segments, but not their repetitions.
+/// Loses a burst of new segments. It ends early if the sender repeats one: Linux sends two new
+/// segments after a timeout to test the path, and losing these as well doubles the next timeout.
 #[derive(Default)]
 struct Loss {
     left: AtomicU32,
@@ -58,6 +59,8 @@ impl Loss {
         let is_new = (seq.wrapping_sub(self.highest_seq.load(Relaxed)) as i32) > 0;
         if is_new || tcp.syn() {
             self.highest_seq.store(seq, Relaxed);
+        } else {
+            self.left.store(0, Relaxed);
         }
         is_new && self.left.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_ok()
     }

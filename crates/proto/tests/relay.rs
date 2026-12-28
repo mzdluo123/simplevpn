@@ -245,10 +245,10 @@ async fn tampered_data_is_an_error() {
 
 #[tokio::test]
 async fn truncation_is_an_error() {
-    let err = receive_through(|offset, _| offset < 100_000).await;
-    assert!(
-        matches!(err, RelayError::Outer(err) if matches!(err.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset))
-    );
+    use io::ErrorKind::{ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let RelayError::Outer(err) = receive_through(|offset, _| offset < 100_000).await else { panic!() };
+    // Windows reports an abort if it was sending when the connection broke.
+    assert!(matches!(err.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted), "{err:?}");
 }
 
 struct Pinger {

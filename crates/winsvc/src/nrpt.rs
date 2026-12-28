@@ -380,7 +380,7 @@ pub struct Nrpt {
 }
 
 impl Nrpt {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         if let Err(err) = restore_stale() {
             log::warn!("restoring stale NRPT backup: {err}");
         }

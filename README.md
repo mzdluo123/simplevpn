@@ -277,6 +277,8 @@ tests/e2e/run.py               # 并行运行，约 1 分钟，不需要 root；
 (cd app && flutter test)
 ```
 
+推送到 `main` 和提交 PR 时，[GitHub Actions](.github/workflows/ci.yml) 会运行这些测试，并编译所有平台。构建结果在每次运行的 Artifacts 里：服务器程序可以直接使用；APK 用临时密钥签名，不能覆盖安装正式版；Windows 安装包没有签名。
+
 `tests/stack/run.sh` 用 Linux 内核的 TCP 检验 `vendor/ipstack`，包括吞吐、连接的各种结束方式、空闲唤醒和内存，约 30 秒，也不需要 root。
 
 端到端测试在独立的网络命名空间里运行真实的客户端和服务器，中间是一个只放行 Upgrade 请求、会断开空闲连接的模拟中间盒。
