@@ -33,3 +33,7 @@ zeroize = { version = "1", features = ["derive", "serde"] }
 lto = true
 codegen-units = 1
 strip = true
+
+# macOS 27 refuses to load proc macros that rustc has stripped.
+[profile.release.build-override]
+strip = false

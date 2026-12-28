@@ -12,7 +12,7 @@ The targets in both Xcode projects are defined by `configure_xcode.rb`. After ch
 
 ## Signing setup
 
-Xcode 15 or later and a paid Apple Developer account are required. Register two App IDs with these capabilities:
+Flutter 3.41 or later, Xcode 15 or later and a paid Apple Developer account are required. Register two App IDs with these capabilities:
 
 | App ID | iOS | macOS |
 | --- | --- | --- |
