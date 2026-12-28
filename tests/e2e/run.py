@@ -245,7 +245,8 @@ class Internet:
 
 
 class Resolver:
-    """Minimal DNS over TCP server standing in for Unbound."""
+    """Minimal DNS over TCP server standing in for Unbound. Names in "six" have no IPv4 address,
+    and looking for one in "broken" fails."""
 
     def __init__(self, ns="srv", address="127.0.0.1"):
         self.address, self.queries = address, []
@@ -265,7 +266,11 @@ class Resolver:
                 if qtype == 28:
                     rdata = socket.inet_pton(socket.AF_INET6, "2600::2")
                 count = 8 if name.startswith("big") else 1
-                answer = query[:2] + b"\x81\x80" + struct.pack("!4H", 1, count, 0, 0) + query[12:end]
+                failed = qtype == 1 and name.startswith("broken")
+                if failed or qtype == 1 and name.startswith("six"):
+                    count = 0
+                flags = b"\x81\x82" if failed else b"\x81\x80"
+                answer = query[:2] + flags + struct.pack("!4H", 1, count, 0, 0) + query[12:end]
                 answer += (b"\xc0\x0c" + struct.pack("!2HIH", qtype, 1, 77, len(rdata)) + rdata) * count
                 writer.write(struct.pack("!H", len(answer)) + answer)
 
@@ -1133,9 +1138,21 @@ def test_ipv6_through_the_tunnel(w):
     names = PublicDns("10.0.0.1")
     w.start_client(options=["--nameserver", "10.0.0.1:53"])
     with client_socket(socket.SOCK_DGRAM) as sock:
-        sock.sendto(dns_query(7, "private.example.com", 28), ("198.18.0.2", 53))
-        assert sock.recv(4096).endswith(socket.inet_pton(socket.AF_INET6, "2600::2"))
-    assert ("private.example.com", 28) in w.resolver.queries
+        for name in ("six.example.com", "broken.example.com"):
+            sock.sendto(dns_query(7, name, 28), ("198.18.0.2", 53))
+            assert sock.recv(4096).endswith(socket.inet_pton(socket.AF_INET6, "2600::2")), name
+            assert (name, 28) in w.resolver.queries
+        for kind in (28, 65):
+            sock.sendto(dns_query(kind, "both.example.com", kind), ("198.18.0.2", 53))
+            answer = sock.recv(4096)
+            assert answer[1] == kind and answer[3] & 15 == 0 and answer[6:8] == b"\0\0", answer
+        # Applications ask for both families at once.
+        for i in range(50):
+            sock.sendto(dns_query(2 * i, f"both{i}.example.com"), ("198.18.0.2", 53))
+            sock.sendto(dns_query(2 * i + 1, f"both{i}.example.com", 28), ("198.18.0.2", 53))
+        found = {answer[1]: answer[7] for answer in (sock.recv(4096) for _ in range(100))}
+        assert found == {i: (i + 1) % 2 for i in range(100)}, found
+    assert not any(name.startswith("both") and kind != 1 for name, kind in w.resolver.queries)
     assert not names.queries, names.queries
 
     class Udp(asyncio.DatagramProtocol):

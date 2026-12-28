@@ -7,6 +7,7 @@ pub const HEADER_LEN: usize = 12;
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
+const TYPE_HTTPS: u16 = 65;
 const FLAG_QR: u8 = 0x80;
 const FLAG_TC: u8 = 0x02;
 const FLAG_RA: u8 = 0x80;
@@ -67,13 +68,35 @@ pub fn aaaa_no_data(query: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let end = question_end(query)?;
-    if be16(query, end - 4)? != TYPE_AAAA {
-        return None;
-    }
-    let mut answer = without_records(query, end);
+    (be16(query, end - 4)? == TYPE_AAAA).then(|| no_data(query, end))
+}
+
+fn no_data(query: &[u8], question_end: usize) -> Vec<u8> {
+    let mut answer = without_records(query, question_end);
     answer[2] = (answer[2] | FLAG_QR) & !FLAG_TC;
     answer[3] = FLAG_RA;
-    Some(answer)
+    answer
+}
+
+/// For a query that can yield IPv6 addresses, the same query for IPv4 addresses. HTTPS records
+/// count because they hold address hints.
+pub fn ipv4_lookup(query: &[u8]) -> Option<Vec<u8>> {
+    if !is_query(query) {
+        return None;
+    }
+    let at = question_end(query)? - 4;
+    if !matches!(be16(query, at)?, TYPE_AAAA | TYPE_HTTPS) {
+        return None;
+    }
+    let mut lookup = query.to_vec();
+    lookup[at..at + 2].copy_from_slice(&TYPE_A.to_be_bytes());
+    Some(lookup)
+}
+
+/// The "no such record" answer to `query` if the answer to its [`ipv4_lookup`] has an address.
+pub fn no_data_if_ipv4(query: &[u8], ipv4_answer: &[u8]) -> Option<Vec<u8>> {
+    let end = question_end(query)?;
+    addresses(ipv4_answer).iter().any(IpAddr::is_ipv4).then(|| no_data(query, end))
 }
 
 /// Largest UDP answer the client accepts: its EDNS size, or 512 bytes.
@@ -198,6 +221,24 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_is_hidden_only_behind_ipv4_addresses() {
+        for qtype in [28, 65] {
+            let asked = with_edns(query(9, "vpn.example.com", qtype), 1232);
+            assert_eq!(ipv4_lookup(&asked).unwrap(), with_edns(query(9, "vpn.example.com", 1), 1232));
+            let hidden = no_data_if_ipv4(&asked, &answer()).unwrap();
+            assert!(!is_query(&hidden) && id(&hidden) == Some(9));
+            assert_eq!(&hidden[4..12], [0, 1, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(hidden[HEADER_LEN..], query(9, "vpn.example.com", qtype)[HEADER_LEN..]);
+            let mut none = query(9, "vpn.example.com", 1);
+            none[2] |= FLAG_QR;
+            assert!(no_data_if_ipv4(&asked, &none).is_none());
+        }
+        for qtype in [1, 16] {
+            assert!(ipv4_lookup(&query(9, "vpn.example.com", qtype)).is_none());
+        }
+    }
+
+    #[test]
     fn malformed_messages_do_not_panic() {
         let full = answer();
         for cut in 0..full.len() {
@@ -206,6 +247,7 @@ mod tests {
         let full = with_edns(query(1, "example.com", 28), 4096);
         for cut in 0..full.len() {
             let _ = aaaa_no_data(&full[..cut]);
+            let _ = ipv4_lookup(&full[..cut]);
             let _ = udp_limit(&full[..cut]);
             if cut >= HEADER_LEN {
                 let _ = truncate(&full[..cut]);

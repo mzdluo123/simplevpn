@@ -2,6 +2,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     io,
     net::SocketAddr,
     sync::Arc,
@@ -247,8 +248,32 @@ fn frame_message(message: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// DNS over TCP to the resolver. It may close idle connections, so one is opened whenever a query
+/// Connection to the resolver. It may close idle connections, so one is opened whenever a query
 /// needs it.
+struct Upstream<'a> {
+    resolver: SocketAddr,
+    proxy: Option<&'a Socks5>,
+    stream: Option<TcpStream>,
+    unanswered: usize,
+}
+
+impl Upstream<'_> {
+    async fn send(&mut self, query: &[u8]) -> io::Result<()> {
+        let stream = match &mut self.stream {
+            Some(stream) => stream,
+            none => {
+                let stream = timeout(CONNECT_TIMEOUT, connect(self.resolver, self.proxy)).await??;
+                stream.set_nodelay(true)?;
+                none.insert(stream)
+            }
+        };
+        stream.write_all(&frame_message(query)).await?;
+        self.unanswered += 1;
+        Ok(())
+    }
+}
+
+/// DNS over TCP to the resolver. IPv6 addresses are only passed on for names without IPv4 ones.
 pub(crate) async fn dns(
     conn: &mut Tunnel,
     early: &[u8],
@@ -259,21 +284,22 @@ pub(crate) async fn dns(
     let (mut queries, mut answers) = (Records::default(), Records::default());
     queries.extend(early);
     let (mut received, mut buf) = (Vec::new(), Vec::with_capacity(4096));
-    let mut stream: Option<TcpStream> = None;
-    let mut unanswered = 0usize;
+    let mut upstream = Upstream { resolver, proxy, stream: None, unanswered: 0 };
+    // Queries that wait for the IPv4 addresses of their name. The lookup borrows the query's ID,
+    // which the client keeps unique among its open queries.
+    let mut waiting: HashMap<u16, Vec<u8>> = HashMap::new();
     loop {
         while let Some(query) = queries.next_record() {
             if !ipv6 && let Some(answer) = dns::aaaa_no_data(query) {
                 conn.send_all(&frame_message(&answer)).await?;
                 continue;
             }
-            let upstream = match &mut stream {
-                Some(stream) => stream,
-                none => none.insert(timeout(CONNECT_TIMEOUT, connect(resolver, proxy)).await??),
-            };
-            upstream.set_nodelay(true)?;
-            upstream.write_all(&frame_message(query)).await?;
-            unanswered += 1;
+            if let (Some(lookup), Some(id)) = (dns::ipv4_lookup(query), dns::id(query)) {
+                upstream.send(&lookup).await?;
+                waiting.insert(id, query.to_vec());
+            } else {
+                upstream.send(query).await?;
+            }
         }
         tokio::select! {
             more = conn.recv(&mut received) => {
@@ -283,11 +309,11 @@ pub(crate) async fn dns(
                 queries.extend(&received);
                 received.clear();
             }
-            len = read_some(&mut stream, &mut buf) => {
+            len = read_some(&mut upstream.stream, &mut buf) => {
                 if len? == 0 {
-                    stream = None;
+                    upstream.stream = None;
                     answers = Records::default();
-                    if unanswered > 0 {
+                    if upstream.unanswered > 0 {
                         // The client repeats its open queries on a new connection.
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     }
@@ -296,8 +322,15 @@ pub(crate) async fn dns(
                 answers.extend(&buf);
                 buf.clear();
                 while let Some(answer) = answers.next_record() {
-                    unanswered = unanswered.saturating_sub(1);
-                    conn.send_all(&frame_message(answer)).await?;
+                    upstream.unanswered = upstream.unanswered.saturating_sub(1);
+                    let Some(query) = dns::id(answer).and_then(|id| waiting.remove(&id)) else {
+                        conn.send_all(&frame_message(answer)).await?;
+                        continue;
+                    };
+                    match dns::no_data_if_ipv4(&query, answer) {
+                        Some(answer) => conn.send_all(&frame_message(&answer)).await?,
+                        None => upstream.send(&query).await?,
+                    }
                 }
             }
             () = tokio::time::sleep(DNS_IDLE) => return Ok(()),

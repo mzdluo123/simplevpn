@@ -11,7 +11,7 @@ ping_seconds = { wifi = 40, cellular = 40 } # until a device reported a measurem
 # Networks left out use the congestion control of the system.
 # brutal_mbps = { wifi = 200, cellular = 50 }
 resolver = "127.0.0.1:53"
-ipv6 = false                                # IPv6 exit and AAAA answers; independent of listen
+ipv6 = false                                # IPv6 exit, used for names without IPv4; independent of listen
 # Internal ranges clients may reach; everything not public is denied by default.
 # allow_networks = ["10.1.0.0/16"]
 

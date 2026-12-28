@@ -78,6 +78,7 @@ sudo tunnel-server bootstrap                # 输出引导链接和二维码，�
 - **入口**：新安装的 `server.toml` 使用 `listen = "[::]:9443"`，同时监听 IPv4 和 IPv6；内核不支持 IPv6 时回退到 IPv4。升级不会改动原来的 `0.0.0.0:9443`（仅 IPv4）。开启双栈前检查 IPv6 防火墙规则。如果入口是中间盒，域名的 AAAA 记录应指向能接收 IPv6 的中间盒。
 - **域名选路**：客户端优先尝试 IPv6，不通时快速尝试 IPv4，记住先连通的地址。换网或连接失败后重新解析。`client.json` 中的 IPv6 地址直接写成 `"address": "2001:db8::1"`，端口另填。
 - **出口**：确认服务器能访问 IPv6 网站后，在 `/etc/tunnel/server.toml` 中设置 `ipv6 = true`，执行 `sudo systemctl restart tunnel-server`。服务器自动更新已发布配置，不需要再运行 `config publish`。旧 `client.json` 中的 `ipv6` 不再生效。默认关闭时，隧道拒绝 IPv6 目标，AAAA 查询返回空记录。
+- **优先 IPv4**：出口开启后，域名有 IPv4 地址时只返回 IPv4，AAAA 和 HTTPS 记录返回空；只有 IPv6 的域名照常返回 IPv6。应用自带加密 DNS 或直接连接 IPv6 地址时不受影响。
 
 ### 管理命令
 
