@@ -11,22 +11,23 @@ use std::{
 };
 
 use tokio::sync::Notify;
-use tunnel_core::{Engine, SocketHook};
+use tunnel_core::{Engine, Outside};
 use tunnel_proto::Network;
 use windows_sys::Win32::{
-    Foundation::{ERROR_NOT_FOUND, HANDLE},
+    Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, HANDLE},
     NetworkManagement::{
         IpHelper::{
-            CancelMibChangeNotify2, FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
+            CancelMibChangeNotify2, FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+            GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
             GetUnicastIpAddressTable, IF_TYPE_IEEE80211, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK,
-            IF_TYPE_TUNNEL, IF_TYPE_WWANPP, IF_TYPE_WWANPP2, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
-            MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange, NotifyRouteChange2,
+            IF_TYPE_TUNNEL, IF_TYPE_WWANPP, IF_TYPE_WWANPP2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+            MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange, NotifyRouteChange2,
         },
         Ndis::{IfOperStatusUp, NET_LUID_LH},
     },
     Networking::WinSock::{
         ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
-        IpDadStateDeprecated, IpDadStatePreferred, setsockopt,
+        IpDadStateDeprecated, IpDadStatePreferred, SOCKADDR_INET, setsockopt,
     },
 };
 
@@ -122,6 +123,67 @@ impl Uplink {
             )
         };
         if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// DNS servers of the physical interface. While the tunnel is up, the system resolver only
+    /// asks through it, which cannot work when the tunnel's server has to be found.
+    pub fn nameservers(&self) -> Vec<SocketAddr> {
+        let luids: Vec<u64> = [&self.v4, &self.v6].into_iter().flatten().map(|path| path.luid).collect();
+        nameservers(&luids).unwrap_or_else(|err| {
+            log::warn!("reading DNS servers: {err}");
+            Vec::new()
+        })
+    }
+}
+
+fn nameservers(luids: &[u64]) -> io::Result<Vec<SocketAddr>> {
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    // The size that the documentation recommends; `u64` for the alignment.
+    let mut buffer = vec![0u64; 15 * 1024 / 8];
+    loop {
+        let mut size = size_of_val(&*buffer) as u32;
+        // SAFETY: `size` is the size of the buffer in bytes.
+        let code =
+            unsafe { GetAdaptersAddresses(AF_UNSPEC.into(), flags, null_mut(), buffer.as_mut_ptr().cast(), &mut size) };
+        if code != ERROR_BUFFER_OVERFLOW {
+            check(code)?;
+            break;
+        }
+        buffer.resize((size as usize).div_ceil(8), 0);
+    }
+    let mut found = Vec::new();
+    let mut next: *const IP_ADAPTER_ADDRESSES_LH = buffer.as_ptr().cast();
+    // SAFETY: on success the buffer starts with a list whose pointers stay inside the buffer.
+    while let Some(adapter) = unsafe { next.as_ref() } {
+        next = adapter.Next;
+        // SAFETY: a LUID is always valid as an integer.
+        if !luids.contains(&unsafe { adapter.Luid.Value }) {
+            continue;
+        }
+        let mut next = adapter.FirstDnsServerAddress;
+        // SAFETY: as above.
+        while let Some(server) = unsafe { next.as_ref() } {
+            next = server.Next;
+            let mut addr = SOCKADDR_INET::default();
+            let len = (server.Address.iSockaddrLength as usize).min(size_of_val(&addr));
+            // SAFETY: the source has `iSockaddrLength` bytes, and any bytes are a valid address.
+            unsafe { server.Address.lpSockaddr.cast::<u8>().copy_to(<*mut SOCKADDR_INET>::cast(&mut addr), len) };
+            found.extend(from_sockaddr(&addr).filter(is_usable_nameserver).map(|ip| SocketAddr::new(ip, 53)));
+        }
+    }
+    found.dedup();
+    Ok(found)
+}
+
+/// Local servers would ask through the tunnel as well. Link-local addresses have lost their
+/// scope, and Windows invents site-local ones for interfaces without a DNS server.
+fn is_usable_nameserver(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_unspecified(),
+        IpAddr::V6(ip) => {
+            let is_site_local = ip.segments()[0] & 0xffc0 == 0xfec0;
+            !ip.is_loopback() && !ip.is_unspecified() && !ip.is_unicast_link_local() && !is_site_local
+        }
     }
 }
 
@@ -284,9 +346,15 @@ impl Tracker {
         Arc::new(Self { tunnel, state: Mutex::new(Tracked { uplink: Uplink::default(), suspended: false }) })
     }
 
-    pub fn hook(self: &Arc<Self>) -> SocketHook {
-        let tracker = self.clone();
-        Arc::new(move |socket, addr| tracker.state.lock().unwrap().uplink.bind(socket, addr))
+    pub fn outside(self: &Arc<Self>) -> Outside {
+        let (tracker, same) = (self.clone(), self.clone());
+        Outside::with_nameservers(
+            Arc::new(move |socket, addr| tracker.state.lock().unwrap().uplink.bind(socket, addr)),
+            Arc::new(move || {
+                let uplink = same.state.lock().unwrap().uplink.clone();
+                uplink.nameservers()
+            }),
+        )
     }
 
     /// Tells the engine about the network if that really changed. Must be called inside the
@@ -421,6 +489,21 @@ mod tests {
 
     #[test]
     fn detects_without_error() {
-        Uplink::detect(None).unwrap();
+        let uplink = Uplink::detect(None).unwrap();
+        nameservers(&[&uplink.v4, &uplink.v6].into_iter().flatten().map(|path| path.luid).collect::<Vec<_>>()).unwrap();
+    }
+
+    #[test]
+    fn nameservers_that_need_the_tunnel_or_a_scope_are_skipped() {
+        for (ip, usable) in [
+            ("192.168.0.1", true),
+            ("2001:db8::53", true),
+            ("127.0.0.1", false),
+            ("::1", false),
+            ("fe80::1", false),
+            ("fec0:0:0:ffff::1", false),
+        ] {
+            assert_eq!(is_usable_nameserver(&ip.parse().unwrap()), usable, "{ip}");
+        }
     }
 }

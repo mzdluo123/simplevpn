@@ -34,7 +34,11 @@ enum Command {
     #[command(subcommand)]
     Config(ConfigCommand),
     /// Print the bootstrap link and QR code for signing in
-    Bootstrap,
+    Bootstrap {
+        /// Connect to this domain name or IP address instead of the published ones
+        #[arg(long)]
+        address: Option<String>,
+    },
     /// Write a consistent copy of the database to standard output
     Backup,
 }
@@ -123,7 +127,7 @@ fn run(cli: Cli) -> Result<()> {
             Command::User(command) => user(command, &config).await,
             Command::Device(command) => device(command, &config).await,
             Command::Config(command) => client_config(command, &config).await,
-            Command::Bootstrap => bootstrap(&config),
+            Command::Bootstrap { address } => bootstrap(address, &config),
             Command::Backup => Ok(Database::open(&config.database)?.backup(&mut io::stdout().lock())?),
         }
     })
@@ -294,11 +298,18 @@ async fn client_config(command: ConfigCommand, config: &config::ServerConfig) ->
     Ok(())
 }
 
-fn bootstrap(config: &config::ServerConfig) -> Result<()> {
+fn bootstrap(address: Option<String>, config: &config::ServerConfig) -> Result<()> {
     let current = Database::open(&config.database)?
         .current_config()?
         .ok_or_else(|| Error::from("publish a configuration first: tunnel-server config publish"))?;
-    let uri = Bootstrap { endpoints: current.endpoints }.to_uri();
+    let mut bootstrap = Bootstrap { endpoints: current.endpoints };
+    if let Some(address) = address {
+        bootstrap.endpoints.iter_mut().for_each(|endpoint| endpoint.address.clone_from(&address));
+        // Endpoints that differed only in their address.
+        bootstrap.endpoints.dedup();
+        bootstrap.validate()?;
+    }
+    let uri = bootstrap.to_uri();
     let code = qrcode::QrCode::with_error_correction_level(&uri, qrcode::EcLevel::L)?;
     println!("{uri}\n");
     println!("{}", code.render::<qrcode::render::unicode::Dense1x2>().build());

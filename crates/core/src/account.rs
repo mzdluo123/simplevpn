@@ -15,8 +15,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     Profile,
-    dial::{SocketHook, clock_offset, connect, shake_hands, timestamp},
+    dial::{clock_offset, shake_hands, timestamp},
     outer::OuterStream,
+    outside::Outside,
     status::ErrorCode,
 };
 
@@ -53,7 +54,7 @@ impl From<ErrorCode> for LoginError {
 
 /// Opens an ENROLL connection. The password must not travel in the request, which could be
 /// replayed and has no forward secrecy.
-async fn open(endpoint: &Endpoint, key: &[u8; 32], hook: &SocketHook) -> Result<Conn<OuterStream>, OpenError> {
+async fn open(endpoint: &Endpoint, key: &[u8; 32], outside: &Outside) -> Result<Conn<OuterStream>, OpenError> {
     let mut offset = 0;
     loop {
         let hello = Hello {
@@ -66,7 +67,7 @@ async fn open(endpoint: &Endpoint, key: &[u8; 32], hook: &SocketHook) -> Result<
         };
         let window =
             WindowConfig { initial: INITIAL_WINDOW, max: INITIAL_WINDOW, budget: WindowBudget::new(INITIAL_WINDOW) };
-        let stream = connect(endpoint, hook).await?;
+        let stream = outside.connect(endpoint).await.map_err(OpenError::Unsent)?;
         match shake_hands(stream, endpoint, Credentials::Device(key), &hello, window).await {
             Ok((conn, _)) => return Ok(conn),
             Err(OpenError::Refused { status: 404, date: Some(date) })
@@ -85,13 +86,13 @@ pub async fn login(
     username: String,
     password: Zeroizing<String>,
     device: DeviceInfo,
-    hook: SocketHook,
+    outside: Outside,
 ) -> Result<Profile, LoginError> {
     let pair = generate_keypair().map_err(|_| ErrorCode::Internal)?;
     let private = Zeroizing::new(pair.private);
     let mut opened = None;
     for endpoint in &bootstrap.endpoints {
-        match open(endpoint, &private, &hook).await {
+        match open(endpoint, &private, &outside).await {
             Ok(conn) => {
                 opened = Some(conn);
                 break;

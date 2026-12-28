@@ -12,6 +12,7 @@ pub mod engine;
 pub mod fd;
 pub mod logbuf;
 mod outer;
+mod outside;
 mod power;
 pub mod probe;
 pub mod profile;
@@ -23,8 +24,8 @@ mod tcp;
 mod udp;
 
 pub use account::{DeviceInfo, LoginError, login};
-pub use dial::SocketHook;
 pub use engine::{Engine, EngineConfig, Platform, logout};
+pub use outside::{Nameservers, Outside, SocketHook};
 pub use probe::ProbeResult;
 pub use profile::Profile;
 pub use stack::{DNS_ADDR, PacketSink};

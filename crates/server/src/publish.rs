@@ -44,8 +44,8 @@ fn unknown_field(given: &serde_json::Value, known: &serde_json::Value) -> Option
 
 /// Performs a full handshake through the endpoint, as a device would.
 async fn reach(endpoint: &Endpoint) -> Result<()> {
-    let addr = endpoint.socket_addr().ok_or("invalid address")?;
-    let stream = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+    let address = (endpoint.address.as_str(), endpoint.port);
+    let stream = timeout(Duration::from_secs(5), TcpStream::connect(address)).await??;
     // Signing in is the only mode open to an unknown key.
     let hello = Hello {
         mode: Mode::Enroll,

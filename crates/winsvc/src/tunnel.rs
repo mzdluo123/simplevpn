@@ -96,7 +96,7 @@ impl Tunnel {
         let tracker = Tracker::new(device.luid());
         let listener = Arc::new(Listener { server, storage, events, may_save: Mutex::new(true) });
         let config = EngineConfig { profile, app_version: APP_VERSION.into(), mtu: MTU, low_memory: false };
-        let engine = Engine::start(config, listener.clone(), tracker.hook(), device.sink())?;
+        let engine = Engine::start(config, listener.clone(), tracker.outside(), device.sink())?;
 
         let read = device.reader(engine.clone(), Handle::current());
         let reader = thread::Builder::new().name("wintun".into()).spawn(move || {

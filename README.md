@@ -57,7 +57,7 @@ scripts/build-server.sh        # 生成 dist/tunnel-server
 
 ```bash
 sudo deploy/install.sh dist/tunnel-server   # 安装程序、Unbound、systemd 服务和系统参数
-sudo vi /etc/tunnel/client.json             # 填入口的 IP、端口、Host，以及上一步输出的公钥
+sudo vi /etc/tunnel/client.json             # 填入口的 IP 或域名、端口、Host，以及上一步输出的公钥
 sudo tunnel-server config publish           # 检查配置并发布
 sudo tunnel-server user add alice           # 创建账号
 sudo tunnel-server bootstrap                # 输出引导链接和二维码，交给用户
@@ -65,8 +65,10 @@ sudo tunnel-server bootstrap                # 输出引导链接和二维码，�
 
 再次运行 `install.sh` 即可升级，已有的配置和密钥会保留。
 
-服务器默认监听 `9443` 端口，由中间盒把入口流量转发过来。客户端配置里的入口地址必须是 IP。如果服务器无法经公网地址访问自己，用
+服务器默认监听 `9443` 端口，由中间盒把入口流量转发过来。如果服务器无法经公网地址访问自己，用
 `config publish --force` 跳过连通性检查。
+
+入口地址可以是 IP 或域名。公网 IP 会变时（例如家庭宽带）用域名配合 DDNS：客户端一直使用解析到的地址，连接失败或换网后才重新解析。旧版客户端只接受 IP，要先更新客户端，再发布域名。
 
 ### 管理命令
 
@@ -75,7 +77,7 @@ sudo tunnel-server bootstrap                # 输出引导链接和二维码，�
 | `user add`、`passwd`、`limit`、`remove`、`list` | 管理账号；`passwd --revoke-devices` 同时吊销全部设备 |
 | `device list <用户>`、`device revoke <设备 ID>` | 查看和吊销设备，吊销后立即断开 |
 | `config publish`、`config show` | 发布和查看下发给客户端的配置 |
-| `bootstrap` | 输出引导链接和二维码 |
+| `bootstrap` | 输出引导链接和二维码；`--address <域名或 IP>` 替换链接里的入口地址，不影响已发布的配置 |
 | `keygen` | 生成服务器私钥，不会覆盖已有文件 |
 | `backup` | 把数据库的一致副本写到标准输出 |
 
@@ -90,7 +92,7 @@ sudo tunnel-server bootstrap                # 输出引导链接和二维码，�
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
-| `endpoints` | 必填 | 入口列表，按顺序尝试；`host` 只是 HTTP 头，可以与地址不同 |
+| `endpoints` | 必填 | 入口列表，按顺序尝试；`address` 是 IP 或域名；`host` 只是 HTTP 头，可以与地址不同 |
 | `ipv6` | `false` | 服务器有 IPv6 时才开启，要与 `server.toml` 一致 |
 | `block_quic` | `true` | 是否拒绝 QUIC |
 | `keep_ports` | 5223、5228–5230 | 始终保活的目标端口，用于推送 |

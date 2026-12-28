@@ -1,9 +1,11 @@
 //! The few DNS message operations the tunnel needs. Answers from the resolver are never altered,
 //! apart from restoring the query ID.
 
+use std::net::IpAddr;
+
 pub const HEADER_LEN: usize = 12;
-const TYPE_A: u16 = 1;
-const TYPE_AAAA: u16 = 28;
+pub const TYPE_A: u16 = 1;
+pub const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
 const FLAG_QR: u8 = 0x80;
 const FLAG_TC: u8 = 0x02;
@@ -102,7 +104,32 @@ pub fn truncate(answer: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Builds a plain recursive query. Used by diagnostics and tests.
+/// All IP addresses in the answer section. Aliases need no attention: a recursive resolver
+/// includes the records they lead to.
+pub fn addresses(answer: &[u8]) -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    let mut collect = || {
+        let mut at = question_end(answer)?;
+        for _ in 0..be16(answer, 6)? {
+            at = skip_name(answer, at)?;
+            let data = at + 10;
+            let end = data + be16(answer, at + 8)? as usize;
+            let bytes = answer.get(data..end)?;
+            match be16(answer, at)? {
+                TYPE_A => found.extend(<[u8; 4]>::try_from(bytes).map(IpAddr::from)),
+                TYPE_AAAA => found.extend(<[u8; 16]>::try_from(bytes).map(IpAddr::from)),
+                _ => {}
+            }
+            at = end;
+        }
+        Some(())
+    };
+    // A damaged message still yields the records before the damage.
+    let _ = collect();
+    found
+}
+
+/// Builds a plain recursive query.
 pub fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut msg = Vec::with_capacity(HEADER_LEN + name.len() + 6);
     msg.extend_from_slice(&id.to_be_bytes());
@@ -148,8 +175,34 @@ mod tests {
         assert_eq!(udp_limit(&with_edns(query(1, "a.b", 1), 100)), 512);
     }
 
+    /// An answer with an alias, an IPv4 and an IPv6 address.
+    fn answer() -> Vec<u8> {
+        let mut msg = query(1, "vpn.example.com", TYPE_A);
+        msg[2] |= FLAG_QR;
+        msg[7] = 3;
+        let v6 = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        for (kind, data) in [(5, &[1, b'a', 0xc0, 12][..]), (TYPE_A, &[192, 0, 2, 7]), (TYPE_AAAA, &v6)] {
+            msg.extend_from_slice(&[0xc0, 12]);
+            msg.extend_from_slice(&kind.to_be_bytes());
+            msg.extend_from_slice(&[0, 1, 0, 0, 0, 60, 0, data.len() as u8]);
+            msg.extend_from_slice(data);
+        }
+        msg
+    }
+
+    #[test]
+    fn addresses_are_found_behind_an_alias() {
+        let expected: [IpAddr; 2] = ["192.0.2.7".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        assert_eq!(addresses(&answer()), expected);
+        assert!(addresses(&query(1, "example.com", TYPE_A)).is_empty());
+    }
+
     #[test]
     fn malformed_messages_do_not_panic() {
+        let full = answer();
+        for cut in 0..full.len() {
+            let _ = addresses(&full[..cut]);
+        }
         let full = with_edns(query(1, "example.com", 28), 4096);
         for cut in 0..full.len() {
             let _ = aaaa_no_data(&full[..cut]);

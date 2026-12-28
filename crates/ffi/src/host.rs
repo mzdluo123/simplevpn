@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 use tunnel_core::{
-    DeviceInfo, Engine, EngineConfig, ErrorCode, LoginError, PacketSink, Platform, Profile, SocketHook, Status,
-    account, fd::FdDevice, logbuf,
+    DeviceInfo, Engine, EngineConfig, ErrorCode, LoginError, Outside, PacketSink, Platform, Profile, Status, account,
+    fd::FdDevice, logbuf,
 };
 use tunnel_proto::{Bootstrap, Network};
 use zeroize::Zeroizing;
@@ -85,11 +85,13 @@ fn with_running<T>(f: impl FnOnce(&Running) -> T) -> Option<T> {
     Some(f(running))
 }
 
-fn socket_hook(host: Arc<dyn Host>) -> SocketHook {
-    Arc::new(move |socket, _| match host.protect(socket.as_raw_fd()) {
+/// The system resolver works here: Android and Apple keep the tunnel's own process, including
+/// its lookups, out of the tunnel.
+fn outside(host: Arc<dyn Host>) -> Outside {
+    Outside::new(Arc::new(move |socket, _| match host.protect(socket.as_raw_fd()) {
         true => Ok(()),
         false => Err(std::io::Error::other("socket not protected")),
-    })
+    }))
 }
 
 /// `sink` receives packets for the applications; without one, `attach_fd` provides the way.
@@ -110,8 +112,8 @@ pub fn start(config: &str, host: Arc<dyn Host>, sink: Option<PacketSink>) -> Res
     let device = FdDevice::new();
     let engine = {
         let _guard = runtime.enter();
-        let hook = socket_hook(host.clone());
-        Engine::start(config.into(), Arc::new(HostPlatform(host)), hook, sink.unwrap_or_else(|| device.sink()))?
+        let outside = outside(host.clone());
+        Engine::start(config.into(), Arc::new(HostPlatform(host)), outside, sink.unwrap_or_else(|| device.sink()))?
     };
     *RUNNING.lock().unwrap() = Some(Running { engine, device, mtu, runtime });
     Ok(())
@@ -174,8 +176,8 @@ pub fn sign_in(
     let run = || -> Result<Profile, LoginError> {
         let bootstrap = Bootstrap::parse(bootstrap).map_err(|_| ErrorCode::BadBootstrap)?;
         let device: DeviceInfo = serde_json::from_str(device).map_err(|_| ErrorCode::Internal)?;
-        let hook = socket_hook(host);
-        blocking_runtime()?.block_on(account::login(bootstrap, username.to_owned(), password, device, hook))
+        let outside = outside(host);
+        blocking_runtime()?.block_on(account::login(bootstrap, username.to_owned(), password, device, outside))
     };
     let result: Value = match run() {
         Ok(profile) => json!({ "profile": profile }),
@@ -197,7 +199,7 @@ pub fn logout(config: &str, host: Arc<dyn Host>) -> Result<(), ErrorCode> {
             stop();
             result
         }
-        _ => blocking_runtime()?.block_on(tunnel_core::logout(config.into(), socket_hook(host))),
+        _ => blocking_runtime()?.block_on(tunnel_core::logout(config.into(), outside(host))),
     }
 }
 

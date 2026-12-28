@@ -19,9 +19,10 @@ use tunnel_proto::{
 
 use crate::{
     Profile,
-    dial::{DialError, DialSettings, Dialer, Request, SocketHook},
+    dial::{DialError, DialSettings, Dialer, Request},
     dns::{self, Query, Reply},
     outer::OuterStream,
+    outside::Outside,
     power::{KeepList, SendGate},
     probe::{self, ProbeResult},
     stack::{self, DNS_ADDR, PacketSink, Policy, StackInput},
@@ -177,7 +178,7 @@ impl Engine {
     pub fn start(
         config: EngineConfig,
         platform: Arc<dyn Platform>,
-        hook: SocketHook,
+        outside: Outside,
         sink: PacketSink,
     ) -> Result<Arc<Self>, ErrorCode> {
         let EngineConfig { profile, app_version, mtu, low_memory } = config;
@@ -191,7 +192,7 @@ impl Engine {
         let budget = WindowBudget::new(if low_memory { 16 << 20 } else { 64 << 20 });
         let (version_tx, version_rx) = mpsc::unbounded_channel();
         let settings = dial_settings(&profile, &budget, low_memory);
-        let dialer = Dialer::new(key, hook, status.clone(), gate.clone(), version_tx, settings);
+        let dialer = Dialer::new(key, outside, status.clone(), gate.clone(), version_tx, settings);
         let shared = Arc::new(Shared {
             dialer,
             gate,
@@ -312,8 +313,8 @@ impl Platform for Unattended {
 
 /// Asks the server to remove a device whose tunnel is not running. Independent of all other
 /// engines. Must be called inside a Tokio runtime. The caller deletes the profile either way.
-pub async fn logout(config: EngineConfig, hook: SocketHook) -> Result<(), ErrorCode> {
-    let engine = Engine::start(config, Arc::new(Unattended), hook, Arc::new(|_| {}))?;
+pub async fn logout(config: EngineConfig, outside: Outside) -> Result<(), ErrorCode> {
+    let engine = Engine::start(config, Arc::new(Unattended), outside, Arc::new(|_| {}))?;
     let result = engine.logout().await;
     engine.stop();
     result

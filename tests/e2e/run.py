@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("BIN_DIR", ROOT / "target/release"))
 
 INET, INET2 = "8.8.0.2", "8.8.0.3"
+MOVED_FROM = "10.0.0.3"  # second address of the middlebox
 PASSWORD = "correct horse battery"
 IDLE_LIMIT = 14  # seconds until the middlebox drops a silent connection
 PING = 6
@@ -66,6 +67,7 @@ def setup_network():
             ip(ns, "addr", "add", f"{addr}/24", "dev", dev)
             ip(ns, "link", "set", dev, "up")
     ip("inet", "addr", "add", f"{INET2}/24", "dev", "tosrv")
+    ip("mbox", "addr", "add", f"{MOVED_FROM}/32", "dev", "tocli")
     ip("cli", "tuntap", "add", "dev", "tun0", "mode", "tun")
     ip("cli", "link", "set", "tun0", "mtu", "16444", "up")
     ip("cli", "addr", "add", "198.18.0.1/32", "dev", "tun0")
@@ -129,7 +131,7 @@ class Middlebox:
 
     async def main(self):
         for port in (80, 81):
-            await asyncio.start_server(self.handle, "10.0.0.1", port, limit=1 << 20)
+            await asyncio.start_server(self.handle, "0.0.0.0", port, limit=1 << 20)
 
     async def handle(self, reader, writer):
         self.accepted += 1
@@ -265,6 +267,32 @@ class Resolver:
                 writer.write(struct.pack("!H", len(answer)) + answer)
 
 
+class PublicDns:
+    """DNS over UDP outside of the tunnel; every name has the same address."""
+
+    def __init__(self, address):
+        self.address, self.queries = address, []
+        Loop("mbox", self.main)
+
+    async def main(self):
+        names = self
+
+        class Udp(asyncio.DatagramProtocol):
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def datagram_received(self, query, addr):
+                name, qtype, end = parse_question(query)
+                names.queries.append((name, qtype))
+                if names.address is None:
+                    return
+                answer = query[:2] + b"\x81\x80" + struct.pack("!4H", 1, 1, 0, 0) + query[12:end]
+                answer += b"\xc0\x0c" + struct.pack("!2HIH", 1, 1, 77, 4) + socket.inet_aton(names.address)
+                self.transport.sendto(answer, addr)
+
+        await asyncio.get_running_loop().create_datagram_endpoint(Udp, local_addr=("10.0.0.1", 53))
+
+
 def parse_question(msg):
     at, labels = 12, []
     while msg[at]:
@@ -339,15 +367,15 @@ ping_seconds = {{ wifi = {PING}, cellular = {PING} }}
             time.sleep(0.05)
         raise AssertionError((self.tmp / "server.log").read_text())
 
-    def login(self, password=PASSWORD, ok=True, profile="profile.json", replace=None, env=None):
-        cmd = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", "--profile", self.tmp / profile, "login"]
+    def login(self, password=PASSWORD, ok=True, profile="profile.json", replace=None, env=None, options=()):
+        cmd = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", *options, "--profile", self.tmp / profile, "login"]
         cmd += ["--bootstrap", self.bootstrap, "--user", "alice"] + (["--replace", replace] if replace else [])
         done = subprocess.run(cmd, input=password + "\n", capture_output=True, text=True, env=env)
         assert (done.returncode == 0) == ok, done.stdout + done.stderr
         return done.stdout + done.stderr
 
-    def start_client(self, env=None):
-        cmd = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", "--profile", self.tmp / "profile.json", "run"]
+    def start_client(self, env=None, options=()):
+        cmd = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", *options, "--profile", self.tmp / "profile.json", "run"]
         self.client = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, env=env)
         client = self.client
         threading.Thread(target=lambda: [self.lines.put(line) for line in client.stdout], daemon=True).start()
@@ -816,6 +844,37 @@ def test_next_endpoint_is_used_when_the_first_fails(w):
     for _ in range(5):
         echo_works()
     assert w.mbox.hosts[before:] == ["alive.example.com"] * 5, w.mbox.hosts[before:]
+
+
+def test_server_is_found_again_when_its_domain_moves(w):
+    assert "address" in w.admin("bootstrap", "--address", "vpn.example.com:80", ok=False)
+    w.bootstrap = w.admin("bootstrap", "--address", "vpn.example.com").split()[0]
+    names = PublicDns(MOVED_FROM)
+    options = ["--nameserver", "10.0.0.1:53"]
+    w.stop_client()
+    w.login(options=options)
+    assert names.queries == [("vpn.example.com", 1)], names.queries
+
+    # Without the published IP address, which would help out.
+    profile = w.profile()
+    profile["config"]["endpoints"] = profile["bootstrap"]["endpoints"]
+    (w.tmp / "profile.json").write_text(json.dumps(profile))
+    names.queries.clear()
+    w.drain()
+    w.start_client(options=options)
+    for _ in range(5):
+        echo_works()
+    assert len(names.queries) == 1, "connections share one lookup"
+
+    # The known address still works while the DNS server does not answer.
+    names.address = None
+    w.tell("network cellular")
+    echo_works(timeout=10)
+    assert len(names.queries) > 1
+
+    names.address = "10.0.0.1"
+    ip("mbox", "addr", "del", f"{MOVED_FROM}/32", "dev", "tocli")
+    echo_works(timeout=30)
 
 
 def test_connections_share_the_keys_of_one_handshake(w):

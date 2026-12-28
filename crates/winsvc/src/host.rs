@@ -14,7 +14,8 @@ use tokio::{
     task::spawn_blocking,
 };
 use tunnel_core::{
-    DeviceInfo, Engine, EngineConfig, ErrorCode, LoginError, Profile, SocketHook, Status, TunnelState, account, logbuf,
+    DeviceInfo, Engine, EngineConfig, ErrorCode, LoginError, Outside, Profile, SocketHook, Status, TunnelState,
+    account, logbuf,
 };
 use tunnel_proto::Bootstrap;
 use zeroize::Zeroizing;
@@ -296,8 +297,8 @@ impl Host {
         let Server { id, bootstrap, .. } = self.state().servers.selected().cloned().ok_or(ErrorCode::BadBootstrap)?;
         let device =
             DeviceInfo { name: params.device_name, platform: "windows".into(), replace: params.replace_device };
-        let hook = direct_hook()?;
-        let profile = account::login(bootstrap, params.username, params.password, device, hook).await?;
+        let outside = self.outside()?;
+        let profile = account::login(bootstrap, params.username, params.password, device, outside).await?;
 
         let _control = self.control.lock().await;
         // Somebody else may have removed or changed the server meanwhile.
@@ -343,12 +344,12 @@ impl Host {
     async fn remove_device(&self, profile: Profile) {
         let result = match self.engine() {
             Some(engine) if engine.profile().is_same_device(&profile) => engine.logout().await,
-            _ => match direct_hook() {
-                Ok(hook) => {
+            _ => match self.outside() {
+                Ok(outside) => {
                     let app_version = APP_VERSION.into();
                     tunnel_core::logout(
                         EngineConfig { profile, app_version, mtu: device::MTU, low_memory: false },
-                        hook,
+                        outside,
                     )
                     .await
                 }
@@ -362,6 +363,21 @@ impl Host {
 
     fn engine(&self) -> Option<Arc<Engine>> {
         self.state().tunnel.as_ref().map(|tunnel| tunnel.engine().clone())
+    }
+
+    /// For connections that do not belong to the tunnel. Another server's may be running.
+    fn outside(&self) -> Result<Outside, ErrorCode> {
+        let uplink = Uplink::detect(None).map_err(|err| {
+            log::warn!("reading routes: {err}");
+            ErrorCode::Internal
+        })?;
+        uplink.network().ok_or(ErrorCode::NoNetwork)?;
+        let bound = uplink.clone();
+        let hook: SocketHook = Arc::new(move |socket, addr| bound.bind(socket, addr));
+        Ok(match self.engine() {
+            Some(_) => Outside::with_nameservers(hook, Arc::new(move || uplink.nameservers())),
+            None => Outside::new(hook),
+        })
     }
 
     async fn start(self: &Arc<Self>) -> Result<(), CallError> {
@@ -470,14 +486,4 @@ impl State {
             tunnel.set_power(self.power, self.settings.power_saving);
         }
     }
-}
-
-/// For connections without a running tunnel.
-fn direct_hook() -> Result<SocketHook, ErrorCode> {
-    let uplink = Uplink::detect(None).map_err(|err| {
-        log::warn!("reading routes: {err}");
-        ErrorCode::Internal
-    })?;
-    uplink.network().ok_or(ErrorCode::NoNetwork)?;
-    Ok(Arc::new(move |socket, addr| uplink.bind(socket, addr)))
 }

@@ -1,6 +1,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, Write},
+    net::SocketAddr,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::fs::OpenOptionsExt,
@@ -12,7 +13,9 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tunnel_core::{DeviceInfo, Engine, EngineConfig, Platform, Profile, SocketHook, Status, fd::FdDevice, login};
+use tunnel_core::{
+    DeviceInfo, Engine, EngineConfig, Outside, Platform, Profile, SocketHook, Status, fd::FdDevice, login,
+};
 use tunnel_proto::Bootstrap;
 use zeroize::Zeroizing;
 
@@ -30,6 +33,9 @@ struct Cli {
     /// Send outer connections through this interface
     #[arg(long, global = true)]
     interface: Option<String>,
+    /// Look the server up here instead of through the system, which may ask through the tunnel
+    #[arg(long, global = true, value_name = "ADDRESS:PORT")]
+    nameserver: Option<SocketAddr>,
     #[command(subcommand)]
     command: Command,
 }
@@ -72,11 +78,15 @@ fn save(path: &Path, profile: &Profile) -> io::Result<()> {
     file.write_all(&serde_json::to_vec_pretty(profile)?)
 }
 
-fn hook(interface: Option<String>) -> SocketHook {
-    Arc::new(move |socket, _| match &interface {
+fn outside(interface: Option<String>, nameserver: Option<SocketAddr>) -> Outside {
+    let hook: SocketHook = Arc::new(move |socket, _| match &interface {
         Some(name) => socket.bind_device(Some(name.as_bytes())),
         None => Ok(()),
-    })
+    });
+    match nameserver {
+        Some(server) => Outside::with_nameservers(hook, Arc::new(move || vec![server])),
+        None => Outside::new(hook),
+    }
 }
 
 struct Terminal {
@@ -119,14 +129,14 @@ fn open_tun(name: &str) -> io::Result<OwnedFd> {
 }
 
 async fn run(cli: Cli) -> Result<(), Error> {
-    let hook = hook(cli.interface);
+    let outside = outside(cli.interface, cli.nameserver);
     match cli.command {
         Command::Login { bootstrap, user, device, replace } => {
             let mut line = Zeroizing::new(String::new());
             io::stdin().lock().read_line(&mut line)?;
             let password = Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_owned());
             let device = DeviceInfo { name: device, platform: "linux".into(), replace };
-            match login(Bootstrap::parse(&bootstrap)?, user, password, device, hook).await {
+            match login(Bootstrap::parse(&bootstrap)?, user, password, device, outside).await {
                 Ok(profile) => {
                     save(&cli.profile, &profile)?;
                     println!("signed in, device {}", profile.device_id);
@@ -141,7 +151,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 EngineConfig { profile, app_version: env!("CARGO_PKG_VERSION").into(), mtu: MTU, low_memory: false };
             let device = FdDevice::new();
             let terminal = Arc::new(Terminal { profile: cli.profile });
-            let engine = Engine::start(config, terminal, hook, device.sink()).map_err(|err| format!("{err:?}"))?;
+            let engine = Engine::start(config, terminal, outside, device.sink()).map_err(|err| format!("{err:?}"))?;
             device.attach(open_tun(&tun)?, &engine, MTU)?;
             follow_commands(&engine).await?;
             engine.stop();

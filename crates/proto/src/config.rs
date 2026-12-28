@@ -11,7 +11,7 @@ pub const BOOTSTRAP_URI_PREFIX: &str = "simplevpn://bootstrap?d=";
 pub enum ConfigError {
     #[error("no endpoints")]
     NoEndpoints,
-    #[error("endpoint {0}: address must be an IP address")]
+    #[error("endpoint {0}: address must be an IP address or a domain name, without a port")]
     Address(usize),
     #[error("endpoint {0}: port must not be 0")]
     Port(usize),
@@ -30,7 +30,7 @@ pub enum ConfigError {
 }
 
 /// One way to reach the server. `host` is only the HTTP `Host` header; the TCP connection goes to
-/// `address:port`.
+/// `address:port`, where `address` is an IP address or a domain name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub address: String,
@@ -41,6 +41,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// `None` if the address is a domain name.
     pub fn socket_addr(&self) -> Option<SocketAddr> {
         Some(SocketAddr::new(self.address.parse().ok()?, self.port))
     }
@@ -50,7 +51,7 @@ impl Endpoint {
     }
 
     fn validate(&self, index: usize) -> Result<(), ConfigError> {
-        if self.address.parse::<IpAddr>().is_err() {
+        if !valid_address(&self.address) {
             return Err(ConfigError::Address(index));
         }
         if self.port == 0 {
@@ -75,6 +76,12 @@ pub fn encode_key(key: &[u8]) -> String {
 
 pub fn decode_key(text: &str) -> Option<[u8; KEY_LEN]> {
     STANDARD.decode(text.trim()).ok()?.try_into().ok()
+}
+
+fn valid_address(address: &str) -> bool {
+    // A number at the end means a mistyped IP address; no such top-level domain exists.
+    let is_number = |label: &str| label.bytes().all(|b| b.is_ascii_digit());
+    address.parse::<IpAddr>().is_ok() || (valid_name(address) && !address.rsplit('.').next().is_some_and(is_number))
 }
 
 /// Accepts a domain name, an IPv4 address or a bracketed IPv6 address, each with an optional
@@ -107,6 +114,10 @@ pub fn valid_host(host: &str) -> bool {
     if host.starts_with('[') {
         return true;
     }
+    valid_name(name)
+}
+
+fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|label| {
@@ -217,8 +228,12 @@ impl Bootstrap {
             }
             None => serde_json::from_str(text).map_err(|_| ConfigError::BootstrapLink)?,
         };
-        validate_endpoints(&bootstrap.endpoints)?;
+        bootstrap.validate()?;
         Ok(bootstrap)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_endpoints(&self.endpoints)
     }
 }
 
@@ -263,6 +278,16 @@ mod tests {
             "用户.com",
         ] {
             assert!(!valid_host(host), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn address_validation() {
+        for address in ["203.0.113.10", "2001:db8::1", "vpn.example.com", "nas"] {
+            assert!(valid_address(address), "{address}");
+        }
+        for address in ["", "203.0.113", "203.0.113.256", "vpn.example.com:80", "[::1]", "http://a.b", "a b", "a..b"] {
+            assert!(!valid_address(address), "{address:?}");
         }
     }
 

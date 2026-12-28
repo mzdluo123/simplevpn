@@ -4,7 +4,6 @@
 use std::{
     collections::{HashMap, VecDeque},
     io,
-    net::SocketAddr,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -13,7 +12,7 @@ use std::{
 };
 
 use tokio::{
-    net::{TcpSocket, TcpStream},
+    net::TcpStream,
     sync::{Notify, mpsc},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
@@ -28,22 +27,17 @@ use zeroize::Zeroizing;
 
 use crate::{
     outer::OuterStream,
+    outside::Outside,
     power::SendGate,
     status::{ErrorCode, StatusHub, TunnelState},
 };
 
-/// Called before each outer socket connects, to keep it out of the tunnel.
-pub type SocketHook = Arc<dyn Fn(&socket2::Socket, SocketAddr) -> io::Result<()> + Send + Sync>;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const REFUSALS_UNTIL_REVOKED: u32 = 3;
 /// Middleboxes give up on a silent connection within seconds.
 const PRECONNECT_LIFETIME: Duration = Duration::from_secs(8);
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const UNACKED_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Request {
     pub mode: Mode,
@@ -79,31 +73,6 @@ pub(crate) enum DialError {
     Open(#[from] OpenError),
 }
 
-/// Opens one TCP connection outside the tunnel.
-pub(crate) async fn connect(endpoint: &Endpoint, hook: &SocketHook) -> Result<TcpStream, OpenError> {
-    let addr = endpoint
-        .socket_addr()
-        .ok_or_else(|| OpenError::Unsent(io::Error::new(io::ErrorKind::InvalidInput, "endpoint address")))?;
-    let prepare = || {
-        let socket = socket2::Socket::new(
-            socket2::Domain::for_address(addr),
-            socket2::Type::STREAM,
-            Some(socket2::Protocol::TCP),
-        )?;
-        socket.set_nonblocking(true)?;
-        socket.set_tcp_nodelay(true)?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        socket.set_tcp_user_timeout(Some(UNACKED_TIMEOUT))?;
-        hook(&socket, addr)?;
-        Ok(TcpSocket::from_std_stream(socket.into()))
-    };
-    let socket = prepare().map_err(OpenError::Unsent)?;
-    match timeout(CONNECT_TIMEOUT, socket.connect(addr)).await {
-        Ok(result) => result.map_err(OpenError::Unsent),
-        Err(_) => Err(OpenError::Unsent(io::ErrorKind::TimedOut.into())),
-    }
-}
-
 pub(crate) async fn shake_hands(
     stream: TcpStream,
     endpoint: &Endpoint,
@@ -128,7 +97,7 @@ pub(crate) fn timestamp(offset: i64) -> u64 {
 
 /// A TCP connection for a request that is expected soon. It may still be connecting.
 struct Spare {
-    connecting: AbortOnDropHandle<Result<TcpStream, OpenError>>,
+    connecting: AbortOnDropHandle<io::Result<TcpStream>>,
     endpoint: Endpoint,
     started: Instant,
 }
@@ -205,7 +174,7 @@ impl Drop for ProbeGuard {
 
 pub(crate) struct Dialer {
     key: Zeroizing<[u8; 32]>,
-    hook: SocketHook,
+    outside: Arc<Outside>,
     status: Arc<StatusHub>,
     gate: Arc<SendGate>,
     /// Receives the server's configuration version whenever it differs from ours.
@@ -261,7 +230,7 @@ pub(crate) struct DialSettings {
 impl Dialer {
     pub fn new(
         key: Zeroizing<[u8; 32]>,
-        hook: SocketHook,
+        outside: Outside,
         status: Arc<StatusHub>,
         gate: Arc<SendGate>,
         new_version: mpsc::UnboundedSender<u32>,
@@ -291,7 +260,7 @@ impl Dialer {
         };
         Arc::new(Self {
             key,
-            hook,
+            outside: Arc::new(outside),
             status,
             gate,
             new_version,
@@ -318,6 +287,7 @@ impl Dialer {
     /// Closes everything that used the old network. `None` pauses all attempts until a network
     /// returns.
     pub fn set_network(&self, network: Option<Network>) {
+        self.outside.doubt_all();
         let old = {
             let mut state = self.state.lock().unwrap();
             state.network = network;
@@ -483,7 +453,7 @@ impl Dialer {
         };
         let stream = match spare {
             Some(stream) => stream,
-            None => connect(&ticket.endpoint, &self.hook).await?,
+            None => self.outside.connect(&ticket.endpoint).await.map_err(OpenError::Unsent)?,
         };
         let credentials = match &ticket.stream {
             Some((session, stream)) => Credentials::Stream(session, *stream),
@@ -561,6 +531,7 @@ impl Dialer {
     }
 
     fn on_failure(&self, ticket: &Ticket, err: &OpenError) {
+        self.outside.doubt(&ticket.endpoint.address);
         let mut state = self.state.lock().unwrap();
         if ticket.epoch.is_cancelled() || ticket.generation != state.generation {
             return;
@@ -612,8 +583,8 @@ impl Dialer {
         }
         let endpoint = state.candidates[state.current].clone();
         let connecting = {
-            let (endpoint, hook) = (endpoint.clone(), self.hook.clone());
-            AbortOnDropHandle::new(tokio::spawn(async move { connect(&endpoint, &hook).await }))
+            let (endpoint, outside) = (endpoint.clone(), self.outside.clone());
+            AbortOnDropHandle::new(tokio::spawn(async move { outside.connect(&endpoint).await }))
         };
         state.spares.push_back(Spare { connecting, endpoint, started: Instant::now() });
         if !std::mem::replace(&mut state.sweeping, true) {
