@@ -66,9 +66,9 @@ class Trace:
 
     def window(self, start, duration):
         # A completed handshake still has a radio tail when measurement starts.
-        prior = max(t for t, _ in self.events if t < start)
+        prior = max((t for t, _ in self.events if t < start), default=None)
         frames = [[round(t - start, 4), size] for t, size in self.events if 0 <= t - start < duration]
-        return round(prior - start, 4), frames
+        return round(prior - start, 4) if prior is not None else None, frames
 
 
 def client_stats(world):
@@ -132,6 +132,41 @@ def configure_link(args):
                 observed=probe_link() if not args.loss else None)
 
 
+def lookup(index, direct):
+    name = f'host{index}.example.com'
+    query = lab.dns_query(index % 65536, name)
+    with lab.client_socket(socket.SOCK_DGRAM) as sock:
+        sock.connect(('10.0.0.1' if direct else '198.18.0.2', 53))
+        sock.sendall(query)
+        answer = sock.recv(4096)
+    assert answer[:2] == query[:2] and answer[2:8] == b'\x81\x80\x00\x01\x00\x01'
+    assert lab.parse_question(answer)[:2] == (name, 1) and answer.endswith(socket.inet_aton(lab.INET))
+
+
+def background(args, peers):
+    # Independent apps issue staggered writes without waiting for one another's echoes.
+    with ThreadPoolExecutor(len(peers)) as pool:
+        start = time.monotonic()
+
+        def app(number, sock):
+            events = []
+            phase = 0.6 * number / (len(peers) - 1)
+            for offset in range(args.period, args.duration - 1, args.period):
+                time.sleep(max(0, start + offset + phase - time.monotonic()))
+                message = struct.pack('!II', number, offset)
+                sent = time.monotonic()
+                sock.sendall(message)
+                assert sock.recv(len(message), socket.MSG_WAITALL) == message
+                events.append((round(sent - start, 4), number, round((time.monotonic() - sent) * 1000, 2)))
+            return events
+
+        jobs = [pool.submit(app, number, sock) for number, (sock, _) in enumerate(peers)]
+        events = sorted(event for job in jobs for event in job.result())
+    time.sleep(max(0, start + args.duration - time.monotonic()))
+    assert time.monotonic() - start < args.duration + 0.1, 'workload overran the sample'
+    return dict(app_sends=[[t, app] for t, app, _ in events], latency_ms=[delay for _, _, delay in events])
+
+
 def exercise(args, internet, peers):
     delays = []
     start = time.monotonic()
@@ -140,14 +175,16 @@ def exercise(args, internet, peers):
         time.sleep(max(0, start + offset - time.monotonic()))
 
     for index, offset in enumerate(range(args.period, args.duration, args.period)):
-        if args.scenario == 'idle':
+        if args.scenario in ('idle', 'standby'):
             break
         until(offset)
         sent = time.monotonic()
         message = struct.pack('!I', index)
         if args.scenario == 'gcm':
             message = message[-args.size:].ljust(args.size, b'\0')
-        if args.scenario == 'browse':
+        if args.scenario == 'dns':
+            lookup(index, args.direct)
+        elif args.scenario == 'browse':
             with lab.connect(7) as web:
                 web.sendall(message)
                 assert web.recv(4, socket.MSG_WAITALL) == message
@@ -169,7 +206,7 @@ def exercise(args, internet, peers):
         delays.append(round((time.monotonic() - sent) * 1000, 2))
     until(args.duration)
     assert time.monotonic() - start < args.duration + 0.1, 'workload overran the sample'
-    return delays
+    return dict(latency_ms=delays)
 
 
 def workload(args, internet, world):
@@ -178,29 +215,37 @@ def workload(args, internet, world):
         trace = Trace()
         with trace.record():
             for _ in range(args.connections):
-                sock = stack.enter_context(lab.connect(5228))
+                sock = stack.enter_context(lab.connect(7 if args.scenario == 'background' else 5228))
                 sock.sendall(b'a')
                 assert sock.recv(1) == b'a'
                 peers.append((sock, internet.peers.get(timeout=2)))
             time.sleep(0.5)  # exclude handshake, initial echo and delayed ACKs
             cpu = client_stats(world)
             start = time.time()
-            latencies = exercise(args, internet, peers)
+            sample = background(args, peers) if args.scenario == 'background' else exercise(args, internet, peers)
             cpu_ms = round((client_stats(world) - cpu) * 1000) if world else None
         prior, events = trace.window(start, args.duration)
         # Verify liveness outside the measurement window, even on completely idle sockets.
         for sock, _ in peers:
             sock.sendall(b'z')
             assert sock.recv(1) == b'z'
-        return dict(vars(args), cpu_ms=cpu_ms, latency_ms=latencies, prior_s=prior, frames=events)
+        if not peers and world:
+            world.drain()
+            world.tell('status')
+            world.wait_for('"connected"')
+            with lab.connect(7) as check:
+                check.sendall(b'z')
+                assert check.recv(1) == b'z'
+        return dict(vars(args), cpu_ms=cpu_ms, prior_s=prior, frames=events, **sample)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('scenario', choices=['idle', 'push', 'gcm', 'chat', 'browse', 'media', 'udp'])
+    parser.add_argument('scenario', choices=['idle', 'standby', 'dns', 'background', 'push', 'gcm',
+                                             'chat', 'browse', 'media', 'udp'])
     parser.add_argument('--size', type=int, choices=[1, 512, 1024], help='GCM application bytes')
     parser.add_argument('--direct', action='store_true')
-    parser.add_argument('--connections', type=int, default=1)
+    parser.add_argument('--connections', type=int)
     parser.add_argument('--duration', type=int)
     parser.add_argument('--period', type=int)
     parser.add_argument('--ping', type=int, default=40)
@@ -208,6 +253,12 @@ def main():
     parser.add_argument('--rtt', type=float, help='fixed symmetric netem delay, round trip in ms')
     parser.add_argument('--loss', type=float, default=0, help='independent loss percentage per direction')
     args = parser.parse_args(Path('/args').read_text().splitlines())
+    if args.connections is None:
+        args.connections = {'dns': 0, 'standby': 0, 'background': 3}.get(args.scenario, 1)
+    if args.scenario == 'standby' and (args.connections or args.period is not None):
+        parser.error('standby has no application connections or messages; use idle for push connections')
+    if args.scenario == 'background' and not 2 <= args.connections <= 32:
+        parser.error('background requires 2 to 32 independent TCP streams')
     if args.scenario == 'gcm':
         args.size = args.size or 512
         if args.period not in (None, 60, 480, 720) or args.connections != 1:
@@ -215,23 +266,33 @@ def main():
     elif args.size is not None:
         parser.error('--size is only valid for gcm')
     if args.period is None:
-        args.period = 60 if args.scenario == 'gcm' else 8
+        args.period = {'gcm': 60, 'dns': 45}.get(args.scenario, 8)
     if args.duration is None:
-        args.duration = 2 * args.period + 15 if args.scenario == 'gcm' else 39
+        args.duration = {'gcm': 2 * args.period + 15, 'dns': 2 * args.period + 10,
+                         'standby': 3600}.get(args.scenario, 39)
     if args.rtt is None:
         args.link = args.link or 'lte-becker'
     elif args.link not in (None, 'wifi'):
         parser.error('--rtt cannot override a calibrated cellular profile')
     elif not math.isfinite(args.rtt) or args.rtt < 0:
         parser.error('invalid round trip time')
-    if args.scenario != 'idle' and args.period >= args.duration:
+    if args.scenario not in ('idle', 'standby') and args.period >= args.duration:
         parser.error('window must include at least one message')
-    if args.ping < 5 or min(args.connections, args.period, args.duration) < 1 or not 0 <= args.loss < 100:
+    if args.scenario == 'background' and (args.period + 2 > args.duration or args.period + 2 > args.ping):
+        parser.error('allow two seconds after a background round before the sample ends or TCP goes idle')
+    minimum = 0 if args.scenario in ('dns', 'standby') else 1
+    if (args.ping < 5 or args.connections < minimum or min(args.period, args.duration) < 1
+            or not 0 <= args.loss < 100):
         parser.error('invalid network or workload parameters')
     lab.PING, lab.IDLE_LIMIT = args.ping, args.ping + 8
     lab.setup_network()
     network = configure_link(args)
     internet = Push()
+    if args.scenario == 'dns':
+        if args.direct:
+            lab.PublicDns(lab.INET)
+        else:
+            lab.Resolver()
     world = None
     if args.direct:
         for name in ('mbox', 'srv'):

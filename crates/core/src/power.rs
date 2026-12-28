@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::Instant;
+use tokio::{task::JoinHandle, time::Instant};
 
 const MAX_HOLD: Duration = Duration::from_secs(1);
 /// After traffic the radio stays awake, so sending more costs little.
@@ -22,7 +22,7 @@ const BULK: usize = 4096;
 #[derive(Default)]
 struct Held {
     wakers: Vec<Waker>,
-    timer_running: bool,
+    timer: Option<JoinHandle<()>>,
 }
 
 /// One gate for the whole process: held writes leave together.
@@ -49,9 +49,19 @@ impl SendGate {
         self.base.elapsed().as_millis() as u64
     }
 
-    fn release(&self) {
+    fn release(&self, expired: Option<tokio::task::Id>) {
         let wakers = {
             let mut held = self.held.lock().unwrap();
+            if let Some(id) = expired {
+                // abort() cannot stop a timer already running on another worker.
+                if held.timer.as_ref().map(JoinHandle::id) != Some(id) {
+                    return;
+                }
+                held.timer = None;
+                self.last_activity_ms.store(self.now_ms(), Ordering::SeqCst);
+            } else if let Some(timer) = held.timer.take() {
+                timer.abort();
+            }
             self.has_held.store(false, Ordering::SeqCst);
             std::mem::take(&mut held.wakers)
         };
@@ -61,7 +71,7 @@ impl SendGate {
     pub fn set_interactive(&self, on: bool) {
         self.batching.store(!on, Ordering::SeqCst);
         if on {
-            self.release();
+            self.release(None);
         }
     }
 
@@ -73,7 +83,7 @@ impl SendGate {
     pub fn note_activity(&self) {
         self.last_activity_ms.store(self.now_ms(), Ordering::SeqCst);
         if self.has_held.load(Ordering::SeqCst) {
-            self.release();
+            self.release(None);
         }
     }
 
@@ -92,14 +102,12 @@ impl SendGate {
                 if !held.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
                     held.wakers.push(cx.waker().clone());
                 }
-                if !held.timer_running {
-                    held.timer_running = true;
+                if held.timer.is_none() {
                     let gate = self.clone();
-                    tokio::spawn(async move {
+                    held.timer = Some(tokio::spawn(async move {
                         tokio::time::sleep(MAX_HOLD).await;
-                        gate.held.lock().unwrap().timer_running = false;
-                        gate.note_activity();
-                    });
+                        gate.release(Some(tokio::task::id()));
+                    }));
                 }
                 return Poll::Pending;
             }
@@ -191,6 +199,11 @@ mod tests {
             };
             let (a, b, ()) = tokio::join!(permit(&gate, 1), permit(&gate, 2), release);
             assert!(a == b && a < Duration::from_millis(400), "{a:?} {b:?}");
+            // More than two seconds after release, but less than two seconds after
+            // the cancelled deadline: the next small write must wait a full hold.
+            gate.set_interactive(false);
+            tokio::time::sleep(Duration::from_millis(RADIO_AWAKE_MS + 100)).await;
+            assert!(permit(&gate, 3).await >= MAX_HOLD);
         }
     }
 

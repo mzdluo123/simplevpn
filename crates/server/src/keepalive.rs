@@ -12,7 +12,10 @@ use std::{
 };
 
 use atomic_waker::AtomicWaker;
-use tokio::time::{Instant, sleep_until};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep_until},
+};
 use tunnel_proto::relay::Command;
 
 /// Traffic within this time before a tick makes a ping pointless.
@@ -50,6 +53,7 @@ pub struct Keepalive {
     base: Instant,
     interval_ms: AtomicU64,
     last_tick: AtomicU64,
+    earlier: Notify,
     group: Mutex<Group>,
 }
 
@@ -129,6 +133,7 @@ impl Keepalive {
             base: Instant::now(),
             interval_ms: AtomicU64::new(0),
             last_tick: AtomicU64::new(0),
+            earlier: Notify::new(),
             group: Mutex::default(),
         })
     }
@@ -139,7 +144,7 @@ impl Keepalive {
 
     /// Adds a connection. `interval` applies to the whole device from now on.
     pub fn join(self: &Arc<Self>, keep: bool, interval: Duration) -> Member {
-        self.interval_ms.store(interval.as_millis() as u64, Ordering::Relaxed);
+        let interval = interval.as_millis() as u64;
         let slot = Arc::new(Slot {
             keep,
             last_activity: AtomicU64::new(self.now()),
@@ -148,13 +153,20 @@ impl Keepalive {
             waker: AtomicWaker::new(),
         });
         let mut group = self.group.lock().unwrap();
+        let previous = self.interval_ms.swap(interval, Ordering::Relaxed);
+        if group.slots.is_empty() {
+            // The previous network may have lost its last stream while run() was asleep.
+            self.last_tick.store(self.now(), Ordering::Relaxed);
+        }
         let id = group.next_id;
         group.next_id += 1;
         group.slots.insert(id, slot.clone());
         if !group.running {
             group.running = true;
-            self.last_tick.store(self.now(), Ordering::Relaxed);
             tokio::spawn(self.clone().run());
+        } else if interval < previous {
+            // notify_one retains a permit even if run() hasn't started waiting yet.
+            self.earlier.notify_one();
         }
         Member { keepalive: self.clone(), id, slot }
     }
@@ -162,7 +174,10 @@ impl Keepalive {
     async fn run(self: Arc<Self>) {
         loop {
             let due = self.last_tick.load(Ordering::Relaxed) + self.interval_ms.load(Ordering::Relaxed);
-            sleep_until(self.base + Duration::from_millis(due)).await;
+            tokio::select! {
+                () = self.earlier.notified() => continue,
+                () = sleep_until(self.base + Duration::from_millis(due)) => {}
+            }
             let mut group = self.group.lock().unwrap();
             if group.slots.is_empty() {
                 group.running = false;
@@ -336,6 +351,36 @@ mod tests {
                 assert!(matches!(next(&other).await, Command::Abort));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shorter_interval_rearms_the_sleeping_group() {
+        for overlap in [false, true] {
+            let clock = Keepalive::new();
+            let mut wifi = Some(clock.join(true, Duration::from_secs(300)));
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            if !overlap {
+                wifi.take();
+            }
+            let start = Instant::now();
+            let cellular = clock.join(true, INTERVAL);
+            assert!(matches!(next(&cellular).await, Command::Ping));
+            // Overlapping streams retain the previous group deadline. An empty group starts fresh.
+            assert_eq!(start.elapsed().as_secs(), if overlap { 25 } else { 40 });
+            drop(wifi);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn longer_interval_does_not_fire_at_the_old_deadline() {
+        let clock = Keepalive::new();
+        let cellular = clock.join(true, INTERVAL);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        drop(cellular);
+        let start = Instant::now();
+        let wifi = clock.join(true, Duration::from_secs(300));
+        assert!(matches!(next(&wifi).await, Command::Ping));
+        assert_eq!(start.elapsed().as_secs(), 300);
     }
 
     #[tokio::test(start_paused = true)]
