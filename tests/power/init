@@ -1,0 +1,9 @@
+#!/bin/busybox sh
+export PATH=/bin BIN_DIR=/bin PYTHONHOME=/usr PYTHONDONTWRITEBYTECODE=1
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+for module in tun veth sch_netem; do insmod /$module.ko || poweroff -f; done
+python3 -u /tests/power/guest.py
+poweroff -f
