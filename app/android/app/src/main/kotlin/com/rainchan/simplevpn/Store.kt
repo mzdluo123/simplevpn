@@ -57,6 +57,11 @@ class Store(context: Context) {
         get() = settings.getBoolean("start_on_boot", false)
         set(value) = settings.edit().putBoolean("start_on_boot", value).apply()
 
+    /** Whether the tunnel is on. Still true after the system killed the process. */
+    var connected: Boolean
+        get() = settings.getBoolean("connected", false)
+        set(value) = settings.edit().putBoolean("connected", value).apply()
+
     var powerSaving: Boolean
         get() = settings.getBoolean("power_saving", true)
         set(value) = settings.edit().putBoolean("power_saving", value).apply()

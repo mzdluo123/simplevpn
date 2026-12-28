@@ -16,6 +16,15 @@ val signing =
 
 val minimumSdk = 26
 
+// Flutter passes the value of --target-platform. An ABI without the Flutter engine would only crash.
+val targetPlatforms = providers.gradleProperty("target-platform").orNull?.split(',')
+val abis =
+    listOf(
+            Triple("arm64-v8a", "android-arm64", "aarch64-linux-android"),
+            Triple("x86_64", "android-x64", "x86_64-linux-android"),
+        )
+        .filter { (_, platform) -> targetPlatforms == null || platform in targetPlatforms }
+
 android {
     namespace = "com.rainchan.simplevpn"
     compileSdk = 36
@@ -43,7 +52,7 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += abis.map { (abi) -> abi }
         }
     }
 
@@ -113,7 +122,7 @@ abstract class CargoBuild @Inject constructor(private val exec: ExecOperations, 
 
 androidComponents {
     onVariants { variant ->
-        for ((abiName, rustTarget) in mapOf("arm64-v8a" to "aarch64-linux-android", "x86_64" to "x86_64-linux-android")) {
+        for ((abiName, _, rustTarget) in abis) {
             val suffix = variant.name.replaceFirstChar(Char::uppercase) + abiName.replace("-", "").replace("_", "")
             val task =
                 tasks.register<CargoBuild>("buildCore$suffix") {

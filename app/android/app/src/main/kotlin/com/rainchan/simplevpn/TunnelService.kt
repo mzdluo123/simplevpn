@@ -74,6 +74,7 @@ class TunnelService : VpnService() {
                 return false
             }
             running = true
+            store.connected = true
             TunnelCore.attachFd(tun.detachFd())
             networks.start()
             screen.start()
@@ -84,6 +85,7 @@ class TunnelService : VpnService() {
         synchronized(lock) {
             if (running) {
                 running = false
+                store.connected = false
                 screen.stop()
                 networks.stop()
                 TunnelCore.stop()
