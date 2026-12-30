@@ -2,6 +2,8 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod client;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod profiles;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod system;

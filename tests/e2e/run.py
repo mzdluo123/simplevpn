@@ -471,8 +471,8 @@ ping_seconds = {{ wifi = {PING}, cellular = {PING} }}
 
     def login(self, password=PASSWORD, ok=True, profile="profile.json", replace=None, env=None, options=()):
         cmd = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", *options, "--profile", self.tmp / profile, "login"]
-        cmd += ["--bootstrap", self.bootstrap, "--user", "alice"] + (["--replace", replace] if replace else [])
-        done = subprocess.run(cmd, input=password + "\n", capture_output=True, text=True, env=env)
+        cmd += ["--replace", replace] if replace else []
+        done = subprocess.run(cmd, input=f"{self.bootstrap}\nalice\n{password}\n", capture_output=True, text=True, env=env)
         assert (done.returncode == 0) == ok, done.stdout + done.stderr
         return done.stdout + done.stderr
 
@@ -1280,6 +1280,69 @@ def test_up_configures_and_restores_the_system(w):
     command = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli", *options, "--profile", w.tmp / "profile.json", "logout"]
     sh(*command)
     assert device not in w.admin("device", "list", "alice") and not (w.tmp / "profile.json").exists()
+
+
+def test_named_profiles(w):
+    home, cwd = w.tmp / "home", w.tmp / "cwd"
+    home.mkdir()
+    cwd.mkdir()
+    env = {name: value for name, value in os.environ.items() if not name.startswith("SUDO_")} | {"HOME": str(home)}
+    sh("mount", "-t", "tmpfs", "tmpfs", "/etc")
+    Path("/etc/resolv.conf").write_text("nameserver 10.0.0.1\n")
+    command = ["ip", "netns", "exec", "cli", BIN / "tunnel-cli"]
+
+    def cli(*args, stdin="", ok=True):
+        done = subprocess.run([*command, *args], input=stdin, capture_output=True, text=True, env=env, cwd=cwd)
+        assert (done.returncode == 0) == ok, done.stdout + done.stderr
+        return done.stdout + done.stderr
+
+    def marked():
+        return [line.split()[1] for line in cli("list").splitlines() if line.startswith("*")]
+
+    account = f"{w.bootstrap}\nalice\n{PASSWORD}\n"
+    saved = home / ".config/simplevpn"
+    cli("login", "work", stdin=account)
+    cli("login", "home", stdin=account)
+    work, other = (json.loads((saved / f"{name}.json").read_text()) for name in ("work", "home"))
+    assert work["device_id"] != other["device_id"] and (saved / "home.json").stat().st_mode & 0o777 == 0o600
+    devices = w.admin("device", "list", "alice")
+    assert "command line (work)" in devices and "command line (home)" in devices
+    assert marked() == ["work"], "the first one stays selected"
+    cli("use", "home")
+    assert marked() == ["home"]
+
+    assert "already exists" in cli("login", "work", stdin=account, ok=False)
+    assert json.loads((saved / "work.json").read_text()) == work
+    assert "either" in cli("--profile", saved / "work.json", "up", "home", ok=False)
+    (saved / "broken.json").write_text("{")
+    assert "broken" in cli("list") and "error" in cli("list")
+
+    # The running one may still be written, so it must stay. Others may change.
+    w.stop_client()
+    w.lines = queue.Queue()
+    with open(w.tmp / "up.log", "wb") as log:
+        running = subprocess.Popen([*command, "up", "work"], stdout=log, stderr=log, env=env, cwd=cwd)
+    try:
+        end = time.monotonic() + 10
+        while "all traffic" not in (w.tmp / "up.log").read_text():
+            assert running.poll() is None and time.monotonic() < end, (w.tmp / "up.log").read_text()
+            time.sleep(0.05)
+        assert "in use" in cli("logout", "work", ok=False)
+        assert "in use" in cli("login", "work", "--overwrite", stdin=account, ok=False)
+        cli("logout")
+        assert not (saved / "home.json").exists() and (saved / "work.json").exists()
+    finally:
+        running.terminate()
+        assert running.wait(5) == 0
+
+    # Empty answers keep the server and the user.
+    cli("login", "work", "--overwrite", stdin=f"\n\n{PASSWORD}\n")
+    assert json.loads((saved / "work.json").read_text())["device_id"] != work["device_id"]
+    assert marked() == ["work"], "selected, because the selected one is gone"
+    shutil.copy(saved / "work.json", cwd / "profile.json")
+    assert marked() == ["work"]
+    (saved / "selected").unlink()
+    assert marked() == [str(cwd / "profile.json")], "where earlier versions kept it"
 
 
 SERVER = "8.8.0.1"

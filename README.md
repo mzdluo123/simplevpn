@@ -220,13 +220,12 @@ scripts\build-windows.ps1 [-CertificateThumbprint <指纹>]
 
 ```powershell
 $cli = 'C:\Program Files\SimpleVPN-CLI\tunnel-cli.exe'
-$profile = "$env:LOCALAPPDATA\SimpleVPN-CLI.dat"
-& $cli --profile $profile login --bootstrap '<引导链接>' --user alice
-& $cli --profile $profile up      # 按 Ctrl-C 断开
-& $cli --profile $profile logout  # 注销设备并删除本地配置
+& $cli login work   # 依次输入引导链接、用户名和密码
+& $cli up work      # 按 Ctrl-C 断开
+& $cli logout work  # 注销设备并删除本地配置
 ```
 
-- 默认配置是当前目录下的 `profile.dat`，由 Windows DPAPI 按当前账户加密，与图形客户端的登录信息独立。
+- 配置保存在 `%LOCALAPPDATA%\SimpleVPN-CLI\<名称>.dat`，由 Windows DPAPI 按当前账户加密，与图形客户端的登录信息独立。多份配置的用法见[下文](#多份配置)。
 - `up` 与图形客户端共用同一个虚拟网卡，连接前请先断开另一端。防火墙会阻止其他应用绕过隧道访问外网和局域网。
 - 与 Tailscale 同时运行时，防火墙会自动放行 Tailscale 虚拟网卡（物理网卡仍完全拦截，Tailscale 自身外层连接随默认路由走 SimpleVPN
   隧道）；若 Tailscale 开启了全局 DNS 覆盖（NRPT 根规则 `.`），运行期间会临时收窄为 Tailscale 自己的域名，退出或下次启动时还原。
@@ -239,12 +238,12 @@ $profile = "$env:LOCALAPPDATA\SimpleVPN-CLI.dat"
 ```bash
 cargo build --release -p tunnel-cli
 cd target/release
-./tunnel-cli login --bootstrap '<引导链接>' --user alice   # 提示输入密码，生成 profile.json
-sudo ./tunnel-cli up                                     # 全部流量进隧道，按 Ctrl-C 断开
-./tunnel-cli logout                                      # 从账号中移除这台设备，并删除 profile.json
+./tunnel-cli login work     # 依次输入引导链接、用户名和密码
+sudo ./tunnel-cli up work   # 全部流量进隧道，按 Ctrl-C 断开
+./tunnel-cli logout work    # 从账号中移除这台设备，并删除本地配置
 ```
 
-- `profile.json` 在当前目录，用 `--profile <路径>` 更换。它含有未加密的设备私钥，只有所有者能读。
+- 配置保存在 `~/.config/simplevpn/<名称>.json`，用 `sudo` 运行时也使用原用户的目录。它含有未加密的设备私钥，只有所有者能读。
 - 外层连接走系统的默认网络，换网时自动跟随；用 `--interface <接口>` 固定。
 - 服务器入口是域名时，`up` 直接向当前网络的 DNS 服务器查询，不经过隧道。如果系统 DNS 是本机代理（`127.0.0.1` 之类），要用
   `--nameserver <IP>:53` 指定一个。
@@ -254,6 +253,23 @@ sudo ./tunnel-cli up                                     # 全部流量进隧道
 - 进程退出后，接口、路由和 DNS 设置都会消失。只有不使用 `systemd-resolved` 的 Linux 例外：DNS 写在 `/etc/resolv.conf` 里并持续监听外部改写，
   进程被强行杀死后要再运行一次 `up`，或用 `/etc/resolv.conf.simplevpn` 恢复。
 - Linux 上需要 `iproute2`。
+
+#### 多份配置
+
+每份配置有独立的账号和设备密钥，同一时间只连接一个。
+
+| 命令 | 作用 |
+| --- | --- |
+| `login [名称]` | 登录并保存，省略名称时用 `default`；加 `--overwrite` 重新登录已有的配置，链接和用户名直接回车表示不变 |
+| `list` | 列出全部配置，`*` 是省略名称时使用的那份 |
+| `use <名称>` | 选择省略名称时使用的配置，下次 `up` 生效；第一次登录的配置会自动选中 |
+| `up [名称]`、`logout [名称]` | 连接、注销；正在连接的配置不能注销或重新登录 |
+
+- 名称可以包含小写字母、数字、`-` 和 `_`，最长 32 个字符。
+- 用 `--profile <路径>` 直接指定文件时不搜索，`login` 会覆盖该文件。
+- 指定名称时，先找上述目录，再找当前目录下的同名文件。
+- 省略名称时，依次使用 `use` 选中的配置、当前目录下的 `profile.json`（Windows 为 `profile.dat`，旧版本的默认位置）、仅有的一份配置。
+- 在脚本中，`login` 从标准输入读取三行：引导链接、用户名、密码。
 
 ## 开发
 
